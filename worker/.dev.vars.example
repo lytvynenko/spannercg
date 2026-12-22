@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local development. Use two different random values,
+# for example from: openssl rand -hex 32
+SPANNERCG_READ_TOKEN=
+SPANNERCG_WRITE_TOKEN=
