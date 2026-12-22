@@ -3,11 +3,10 @@
  * database (one per repository graph, plus one for the registry), behind a
  * token-checked HTTP API.
  *
- *   GET    /v1/db/:name          does it exist?
  *   POST   /v1/db/:name/create   { ddl: string[] }
  *   POST   /v1/db/:name/query    { sql, params }           -> NDJSON stream
  *   POST   /v1/db/:name/batch    { groups: Mutation[][] }  -> one status per group
- *   POST   /v1/db/:name/commit   { reads, mutations }      -> all or nothing
+ *   POST   /v1/db/:name/commit   { id, reads, mutations }  -> all or nothing
  *   DELETE /v1/db/:name
  *
  * Errors carry the numeric gRPC-style codes the client already classifies.
@@ -47,7 +46,7 @@ class StoreError extends Error {
   }
 }
 
-/** `$b64` is a BLOB, `$now` the server's clock in milliseconds. */
+/** `$b64` is a BLOB, `$now` the server's clock as ISO text. */
 type WireValue = string | number | null | { $b64: string } | { $now: true };
 type WireRow = Record<string, WireValue>;
 type SqlValue = string | number | null | ArrayBuffer;
@@ -66,15 +65,15 @@ function fail(code: number, message: string): Response {
 }
 
 function errorResponse(err: unknown): Response {
-  if (err instanceof StoreError) return fail(err.code, err.message);
-  return fail(sqlErrorCode(err), messageOf(err));
+  return fail(codeOf(err), messageOf(err));
 }
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /** A missing parent row reads as NOT_FOUND. Everything else SQLite reports is
  *  deterministic, so it must not be a code the client retries. */
-function sqlErrorCode(err: unknown): number {
+function codeOf(err: unknown): number {
+  if (err instanceof StoreError) return err.code;
   const message = messageOf(err);
   if (/UNIQUE constraint failed/i.test(message)) return Code.ALREADY_EXISTS;
   if (/FOREIGN KEY constraint failed/i.test(message)) return Code.NOT_FOUND;
@@ -95,7 +94,7 @@ function toBase64(buffer: ArrayBuffer): string {
 function toSql(value: WireValue | undefined, now: number): SqlValue {
   if (value === null || value === undefined) return null;
   if (typeof value !== 'object') return value;
-  if ('$now' in value) return now;
+  if ('$now' in value) return new Date(now).toISOString();
   return Uint8Array.fromBase64(value.$b64).buffer;
 }
 
@@ -104,12 +103,17 @@ const rowToWire = (row: SqlStorageValue[]): Array<string | number | null> =>
 
 const quote = (identifier: string): string => `"${identifier.replaceAll('"', '""')}"`;
 
+/** Commit ids remembered for replays, which arrive within seconds. */
+const RECENT_COMMITS = 200;
+
 /** Bytes of NDJSON buffered before a chunk goes out. */
 const CHUNK_CHARS = 256 * 1024;
 
 export class GraphDatabase extends DurableObject {
   private readonly sql = this.ctx.storage.sql;
   private readonly tables = new Map<string, { columns: Set<string>; pk: string[] }>();
+  /** Counts changes, so a streaming answer notices one that came in between. */
+  private version = 0;
 
   override async fetch(request: Request): Promise<Response> {
     const action = new URL(request.url).pathname.split('/')[4] ?? '';
@@ -121,10 +125,9 @@ export class GraphDatabase extends DurableObject {
       if (action === 'query') return this.query(await request.json());
       if (action === 'batch') return this.batch(await request.json());
       if (action === 'commit') return this.commit(await request.json());
-      if (request.method === 'DELETE') {
-        await this.ctx.storage.deleteAll();
-        this.tables.clear();
-      }
+      await this.ctx.storage.deleteAll();
+      this.tables.clear();
+      this.version++;
       return Response.json({});
     } catch (err) {
       return errorResponse(err);
@@ -145,6 +148,10 @@ export class GraphDatabase extends DurableObject {
   /**
    * First line `{columns, now}`, then arrays of rows, then `{done: true}` or
    * `{error}`. The last line is what tells the client nothing was cut off.
+   *
+   * SQLite would mix rows from before and after a write into an answer that is
+   * still streaming, so such an answer ends in UNAVAILABLE and the client asks
+   * again.
    */
   private query({ sql, params }: Read): Response {
     assertReadOnly(sql);
@@ -152,6 +159,8 @@ export class GraphDatabase extends DurableObject {
     const cursor = this.sql.exec(sql, ...params.map((p) => toSql(p, now)));
     const rows = cursor.raw();
     const encoder = new TextEncoder();
+    const { version } = this;
+    const unchanged = () => version === this.version;
     let head = `${JSON.stringify({ columns: cursor.columnNames, now })}\n`;
     const body = new ReadableStream<Uint8Array>({
       pull(controller) {
@@ -159,6 +168,7 @@ export class GraphDatabase extends DurableObject {
         let size = 0;
         let last = '';
         try {
+          if (!unchanged()) throw new StoreError(Code.UNAVAILABLE, 'The data changed while it was being read');
           while (size < CHUNK_CHARS) {
             const next = rows.next();
             if (next.done) {
@@ -170,7 +180,7 @@ export class GraphDatabase extends DurableObject {
             size += row.length;
           }
         } catch (err) {
-          last = `${JSON.stringify({ error: { code: sqlErrorCode(err), message: messageOf(err) } })}\n`;
+          last = `${JSON.stringify({ error: { code: codeOf(err), message: messageOf(err) } })}\n`;
         }
         const lines = batch.length > 0 ? `[${batch.join(',')}]\n` : '';
         controller.enqueue(encoder.encode(head + lines + last));
@@ -191,8 +201,7 @@ export class GraphDatabase extends DurableObject {
         this.ctx.storage.transactionSync(() => this.apply(group, now));
         committed.push(index);
       } catch (err) {
-        const code = err instanceof StoreError ? err.code : sqlErrorCode(err);
-        results.push({ indexes: [index], status: { code, message: messageOf(err) } });
+        results.push({ indexes: [index], status: { code: codeOf(err), message: messageOf(err) } });
       }
     });
     if (committed.length > 0) results.push({ indexes: committed, status: { code: 0 } });
@@ -202,14 +211,19 @@ export class GraphDatabase extends DurableObject {
   /**
    * Optimistic transaction: the client sends every query it read together with
    * the rows it saw. If any of them would answer differently now, nothing is
-   * written and the client starts over.
+   * written and the client starts over. `id` names the commit, so a client that
+   * lost the answer can send it again without applying it twice.
    */
-  private commit({ reads, mutations }: {
+  private commit({ id, reads, mutations }: {
+    id: string;
     reads: Array<Read & { rows: unknown[][] }>;
     mutations: Mutation[];
   }): Response {
     const now = Date.now();
+    const { kv } = this.ctx.storage;
     this.ctx.storage.transactionSync(() => {
+      const recent = kv.get<string[]>('commits') ?? [];
+      if (recent.includes(id)) return;
       for (const read of reads) {
         assertReadOnly(read.sql);
         const rows = [...this.sql.exec(read.sql, ...read.params.map((p) => toSql(p, now))).raw()];
@@ -218,11 +232,13 @@ export class GraphDatabase extends DurableObject {
         }
       }
       this.apply(mutations, now);
+      kv.put('commits', [...recent, id].slice(-RECENT_COMMITS));
     });
-    return Response.json({ now });
+    return Response.json({});
   }
 
   private apply(mutations: Mutation[], now: number): void {
+    this.version++;
     for (const mutation of mutations) {
       const { columns, pk } = this.table(mutation.table);
       const table = quote(mutation.table);
@@ -303,7 +319,6 @@ async function authorize(request: Request, needsWrite: boolean): Promise<void> {
 }
 
 const ROUTES: Record<string, { write: boolean }> = {
-  'GET ': { write: false },
   'POST query': { write: false },
   'POST create': { write: true },
   'POST batch': { write: true },
