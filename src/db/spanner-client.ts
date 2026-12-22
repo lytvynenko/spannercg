@@ -33,7 +33,7 @@ export const COMMIT_TIMESTAMP = 'spanner.commit_timestamp()';
 const Code = { UNKNOWN: 2, INVALID_ARGUMENT: 3, DEADLINE_EXCEEDED: 4, PERMISSION_DENIED: 7, ABORTED: 10, UNAVAILABLE: 14, UNAUTHENTICATED: 16 } as const;
 
 const DEFAULT_TIMEOUT_MS = 120_000;
-const MAX_ATTEMPTS = 3;
+const MAX_ATTEMPTS = 4;
 const MAX_TXN_ATTEMPTS = 10;
 
 /** A failed request, with the gRPC status code the stores branch on. */

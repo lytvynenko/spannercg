@@ -278,7 +278,7 @@ export async function resolveLatestVersion(repo = REPO, timeoutMs = 12000): Prom
     /* fall through to error */
   }
   throw new Error(
-    'could not resolve the latest version from GitHub. Check your network, or pin a version: `spannercg upgrade <version>`.'
+    'could not find a published release on GitHub. Check that the project has one and that you are online, or pin a version: `spannercg upgrade <version>`.'
   );
 }
 

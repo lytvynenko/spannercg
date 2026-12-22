@@ -82,7 +82,7 @@ function codeOf(err: unknown): number {
 
 /** Queries come from read-token holders, so they must be a single SELECT. */
 function assertReadOnly(sql: string): void {
-  if (!/^\s*(SELECT|WITH)\b/i.test(sql) || /;|\b(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)) {
+  if (!/^\s*(SELECT|WITH)\b/i.test(sql) || /;|\b(INSERT|UPDATE|DELETE|REPLACE)\b|\bpragma_/i.test(sql)) {
     throw new StoreError(Code.PERMISSION_DENIED, 'Only a single SELECT statement may be queried');
   }
 }
@@ -109,11 +109,15 @@ const RECENT_COMMITS = 200;
 /** Bytes of NDJSON buffered before a chunk goes out. */
 const CHUNK_CHARS = 256 * 1024;
 
+/** Bytes of answers one object may hold ready at a time, out of its 128 MB. */
+const MAX_HELD_BYTES = 32 * 1024 * 1024;
+
 export class GraphDatabase extends DurableObject {
   private readonly sql = this.ctx.storage.sql;
   private readonly tables = new Map<string, { columns: Set<string>; pk: string[] }>();
   /** Counts changes, so a streaming answer notices one that came in between. */
   private version = 0;
+  private heldBytes = 0;
 
   override async fetch(request: Request): Promise<Response> {
     const action = new URL(request.url).pathname.split('/')[4] ?? '';
@@ -125,9 +129,9 @@ export class GraphDatabase extends DurableObject {
       if (action === 'query') return this.query(await request.json());
       if (action === 'batch') return this.batch(await request.json());
       if (action === 'commit') return this.commit(await request.json());
-      await this.ctx.storage.deleteAll();
-      this.tables.clear();
       this.version++;
+      this.tables.clear();
+      await this.ctx.storage.deleteAll();
       return Response.json({});
     } catch (err) {
       return errorResponse(err);
@@ -150,8 +154,8 @@ export class GraphDatabase extends DurableObject {
    * `{error}`. The last line is what tells the client nothing was cut off.
    *
    * SQLite would mix rows from before and after a write into an answer that is
-   * still streaming, so such an answer ends in UNAVAILABLE and the client asks
-   * again.
+   * read piece by piece, so the answer is read at once, as far as memory allows.
+   * Past that, a write ends it in UNAVAILABLE and the client asks again.
    */
   private query({ sql, params }: Read): Response {
     assertReadOnly(sql);
@@ -160,32 +164,51 @@ export class GraphDatabase extends DurableObject {
     const rows = cursor.raw();
     const encoder = new TextEncoder();
     const { version } = this;
-    const unchanged = () => version === this.version;
     let head = `${JSON.stringify({ columns: cursor.columnNames, now })}\n`;
+    let ended = false;
+    const nextChunk = (): Uint8Array => {
+      const batch: string[] = [];
+      let size = 0;
+      let last = '';
+      try {
+        if (version !== this.version) throw new StoreError(Code.UNAVAILABLE, 'The data changed while it was being read');
+        while (size < CHUNK_CHARS) {
+          const next = rows.next();
+          if (next.done) {
+            last = '{"done":true}\n';
+            break;
+          }
+          const row = JSON.stringify(rowToWire(next.value));
+          batch.push(row);
+          size += row.length;
+        }
+      } catch (err) {
+        last = `${JSON.stringify({ error: { code: codeOf(err), message: messageOf(err) } })}\n`;
+      }
+      const lines = batch.length > 0 ? `[${batch.join(',')}]\n` : '';
+      const chunk = encoder.encode(head + lines + last);
+      head = '';
+      ended = last !== '';
+      return chunk;
+    };
+    const held: Uint8Array[] = [];
+    while (!ended && this.heldBytes < MAX_HELD_BYTES) {
+      const chunk = nextChunk();
+      held.push(chunk);
+      this.heldBytes += chunk.byteLength;
+    }
+    const takeHeld = (): Uint8Array | undefined => {
+      const chunk = held.shift();
+      this.heldBytes -= chunk?.byteLength ?? 0;
+      return chunk;
+    };
     const body = new ReadableStream<Uint8Array>({
       pull(controller) {
-        const batch: string[] = [];
-        let size = 0;
-        let last = '';
-        try {
-          if (!unchanged()) throw new StoreError(Code.UNAVAILABLE, 'The data changed while it was being read');
-          while (size < CHUNK_CHARS) {
-            const next = rows.next();
-            if (next.done) {
-              last = '{"done":true}\n';
-              break;
-            }
-            const row = JSON.stringify(rowToWire(next.value));
-            batch.push(row);
-            size += row.length;
-          }
-        } catch (err) {
-          last = `${JSON.stringify({ error: { code: codeOf(err), message: messageOf(err) } })}\n`;
-        }
-        const lines = batch.length > 0 ? `[${batch.join(',')}]\n` : '';
-        controller.enqueue(encoder.encode(head + lines + last));
-        head = '';
-        if (last) controller.close();
+        controller.enqueue(takeHeld() ?? nextChunk());
+        if (ended && held.length === 0) controller.close();
+      },
+      cancel() {
+        while (takeHeld());
       },
     });
     return new Response(body, { headers: { 'content-type': 'application/x-ndjson' } });

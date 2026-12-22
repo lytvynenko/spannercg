@@ -898,7 +898,8 @@ export class SpannerStore implements GraphStore {
   /**
    * Score every node by where it contains each term: its name first, then the
    * qualified name, then signature and docstring.
-   * ponytail: a full table scan; only runs when the local search index cannot.
+   * ponytail: a full table scan, and SQLite LOWER() folds ASCII only; it runs
+   * only when the local search index cannot.
    */
   private async searchNodesByText(query: string, options: SearchOptions): Promise<SearchResult[]> {
     const { kinds, languages, limit = 100, offset = 0 } = options;
@@ -1928,8 +1929,9 @@ export class SpannerStore implements GraphStore {
       end_line: Math.trunc(node.endLine),
       start_column: Math.trunc(node.startColumn),
       end_column: Math.trunc(node.endColumn),
-      docstring: node.docstring ?? null,
-      signature: node.signature ?? null,
+      // A row may hold 8 MB.
+      docstring: node.docstring ? clampIndexedString(node.docstring, 1_000_000) : null,
+      signature: node.signature ? clampIndexedString(node.signature, 1_000_000) : null,
       visibility: node.visibility ?? null,
       is_exported: node.isExported === true,
       is_async: node.isAsync === true,

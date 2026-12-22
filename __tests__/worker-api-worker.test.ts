@@ -60,6 +60,7 @@ describe('Worker API', () => {
     'PRAGMA table_list',
     'DROP TABLE p',
     "ATTACH 'x' AS y",
+    'SELECT * FROM pragma_optimize(65538)',
   ])('a query cannot do anything but read: %s', async (sql) => {
     await call('batch', { groups: [[upsert('keep', 'x')]] });
     const res = await call('query', { sql, params: [] }, { token: READ_TOKEN });
@@ -125,21 +126,41 @@ describe('Worker API', () => {
     expect((await call('commit', { ...body, id: randomUUID() })).code).toBe('6');
   });
 
-  it('never mixes rows from before and after a write into one long answer', async () => {
+  describe('a long answer while another client writes', () => {
     const write = (n: string) => {
       const all = Array.from({ length: 10_000 }, (_, i) => ({ id: `long-${i}`, n: n.repeat(300) }));
       return call('batch', { groups: [[{ op: 'upsert', table: 'p', rows: all }]] });
     };
-    await write('0');
-    const read = () => rows("SELECT id, n FROM p WHERE id LIKE 'long-%'");
-    const [answers] = await Promise.all([
-      Promise.all([read(), read(), read()]),
-      (async () => { for (const n of ['1', '2', '3']) await write(n); })(),
-    ]);
-    for (const answer of answers) {
-      expect(answer).toHaveLength(10_000);
-      expect(new Set(answer.map((r) => r.n)).size).toBe(1);
+    /** Raw answers, so that the client's retries hide nothing. */
+    async function readWhileWriting(sql: string) {
+      await write('0');
+      const [answers] = await Promise.all([
+        Promise.all([0, 1, 2].map(() => call('query', { sql, params: [] }))),
+        (async () => { for (const n of ['1', '2', '3']) await write(n); })(),
+      ]);
+      return answers.map(({ text }) => {
+        const lines = text.trimEnd().split('\n').map((l) => JSON.parse(l) as unknown);
+        const seen = lines.filter(Array.isArray).flat() as string[][];
+        return { count: seen.length, versions: new Set(seen.map((r) => r[1])).size, end: lines.at(-1) };
+      });
     }
+
+    it('is complete and from one moment', async () => {
+      for (const a of await readWhileWriting("SELECT id, n FROM p WHERE id LIKE 'long-%'")) {
+        expect(a).toEqual({ count: 10_000, versions: 1, end: { done: true } });
+      }
+    });
+
+    it('is refused, never mixed, when it is too long to hold in memory', async () => {
+      const answers = await readWhileWriting(
+        "SELECT id, substr(n, 1, 1), printf('%.*c', 8000, 'x') FROM p WHERE id LIKE 'long-%'"
+      );
+      for (const a of answers) {
+        expect(a.versions).toBeLessThanOrEqual(1);
+        if (a.count < 10_000) expect(a.end).toMatchObject({ error: { code: 14 } });
+      }
+      expect(answers.some((a) => a.count < 10_000)).toBe(true);
+    });
   });
 
   it('only one of two transactions that read the same row wins each round', async () => {
