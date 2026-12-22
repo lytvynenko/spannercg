@@ -8,7 +8,7 @@
 
 /**
  * The failure-domain suite (implementation plan phase 4): §6's matrix run
- * against local Omni with REAL PROCESSES — every scenario forks the actual
+ * against the local Worker with REAL PROCESSES — every scenario forks the actual
  * CLI, kills or freezes it at a labeled §4.6 boundary, and ends with the
  * convergence oracle: one clean run must converge BOTH databases to local
  * truth and a further run must report zero work. TTLs are env-compressed.
@@ -16,22 +16,22 @@
  * Rows here: F1/F14 (die after claim), F2 (mid-graph), F3 (between pushes),
  * F4 (mid-registry), F5 (before commit), F6 (SIGSTOP zombie), F7 (claim
  * race via a held claimant), F9 (repeated FAILED pattern), F10 (registry
- * down ⇒ no writes), F11 (purge), F12 (TTL policy present), the #38
+ * down ⇒ no writes), F11 (purge), the #38
  * damaged-graph rebuild via drop-repo + index (the Aug-14 incident class),
  * and the #58 onboarding gate (DONE refuses index / interrupted resumes).
  * F16 lives in the lifecycle suite; F8/F13's endpoint-down variants run in
  * the nightly chaos pass, their in-process seams covered by F9/F4 here.
  */
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawn, ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src/index';
 import { RegistryStore } from '../src/registry/registry-store';
-import { SpannerStore, loadSpannerModule, loadSpannerClient } from '../src/db/spanner-store';
+import { SpannerStore } from '../src/db/spanner-store';
 import { sampledRowOracle } from './helpers/row-sample-oracle';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerDatabase, workerGraphConfig, workerRegistryCoords } from './helpers/worker-test-env';
 
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
 const TTL_MS = 4_000;
@@ -54,9 +54,9 @@ function baseEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
     // graph target and the registry stage pinned via env. Every value is set
     // explicitly so nothing leaks in from the outer shell; per-scenario
     // overrides (e.g. F10's bogus endpoint) win via `extra`.
-    SPANNERCG_SPANNER_BACKEND: 'omni',
+    SPANNERCG_URL: WORKER_URL,
     SPANNERCG_SPANNER_DATABASE: graphDb,
-    SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+    SPANNERCG_TOKEN: WRITE_TOKEN,
     SPANNERCG_REGISTRY_DATABASE: regDb,
     SPANNERCG_REGISTRY_REPO_ID: REPO,
     SPANNERCG_JOB_TTL_MS: String(TTL_MS),
@@ -119,8 +119,8 @@ async function convergedOracle(): Promise<void> {
   expect(again.code).toBe(0);
   expect(again.out).toMatch(/already up to date|0 unchanged|pushed 0|unchanged\)/);
 
-  const g = SpannerStore.open(omniGraphConfig(graphDb));
-  const reg = RegistryStore.open(omniRegistryCoords(regDb));
+  const g = SpannerStore.open(workerGraphConfig(graphDb));
+  const reg = RegistryStore.open(workerRegistryCoords(regDb));
   try {
     const counts = await g.getNodeAndEdgeCount();
     expect(counts.nodes).toBeGreaterThan(0);
@@ -148,14 +148,12 @@ async function convergedOracle(): Promise<void> {
     // and verify column-level equality (maintainer requirement). ONE client
     // for all ~60 point queries — a client per query costs ~0.5-1s of
     // channel/session setup each and made the suite minutes slower.
-    const mod = await loadSpannerModule();
-    const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
     try {
-      const gdb = client.instance('default').database(graphDb);
-      const rdb = client.instance('default').database(regDb);
+      const gdb = workerDatabase(graphDb);
+      const rdb = workerDatabase(regDb);
       /* eslint-disable @typescript-eslint/no-explicit-any */
       const q = (db: any) => async (sql: string, params?: Record<string, unknown>) =>
-        (await db.run({ sql, params, json: true }))[0] as never;
+        (await db.run({ sql, params }))[0] as never;
       await sampledRowOracle({
         localDbPath: path.join(dir, '.spannercg', 'spannercg.db'),
         gq: q(gdb),
@@ -165,7 +163,6 @@ async function convergedOracle(): Promise<void> {
         extractorVersion: require('../package.json').version as string,
       });
     } finally {
-      client.close();
     }
   } finally {
     await g.close().catch(() => undefined);
@@ -175,7 +172,7 @@ async function convergedOracle(): Promise<void> {
 
 
 async function regQuery<T>(sql: string, params?: object): Promise<T[]> {
-  const reg = RegistryStore.open(omniRegistryCoords(regDb));
+  const reg = RegistryStore.open(workerRegistryCoords(regDb));
   try {
     return await (reg as unknown as { q<T2>(s: string, p?: object): Promise<T2[]> }).q<T>(sql, params);
   } finally {
@@ -200,7 +197,7 @@ async function formatMatrixDiagnostics(label: string): Promise<string> {
   } catch (err) {
     parts.push(`regDb query failed: ${err instanceof Error ? err.message : String(err)}`);
   }
-  const g = SpannerStore.open(omniGraphConfig(graphDb));
+  const g = SpannerStore.open(workerGraphConfig(graphDb));
   try {
     const counts = await g.getNodeAndEdgeCount();
     const fence = await g.getMetadata(`writer_epoch:${REPO}`);
@@ -226,9 +223,8 @@ function expectCleanBinding(): void {
 // ---------------------------------------------------------------------------
 // The matrix
 // ---------------------------------------------------------------------------
-describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+describe('failure-domain matrix (real process kills, the local Worker)', () => {
+  beforeAll(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-matrix-'));
     const suffix = `${process.pid % 10000}-${Date.now().toString(36).slice(-4)}`;
     graphDb = `cg-it-mx-${suffix}`;
@@ -256,22 +252,16 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
 
   afterAll(async () => {
     if (!dir) return;
-    const regSt = RegistryStore.open(omniRegistryCoords(regDb));
+    const regSt = RegistryStore.open(workerRegistryCoords(regDb));
     await regSt.dropDatabase().catch(() => undefined);
     await regSt.close().catch(() => undefined);
-    const gSt = SpannerStore.open(omniGraphConfig(graphDb));
+    const gSt = SpannerStore.open(workerGraphConfig(graphDb));
     await gSt.dropDatabase().catch(() => undefined);
     await gSt.close().catch(() => undefined);
     fs.rmSync(dir, { recursive: true, force: true });
   }, 120_000);
 
-  it('F12: the ledger TTL policy exists in the DDL', async () => {
-    const { getRegistrySchemaDDL } = await import('../src/registry/registry-store');
-    expect(getRegistrySchemaDDL().join('\n')).toMatch(/ROW DELETION POLICY/);
-  });
-
-  it('F1/F14: dies right after claiming — zero residue, one-TTL takeover', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('F1/F14: dies right after claiming — zero residue, one-TTL takeover', async () => {
     const f1TtlMs = 10_000; // 2x cold regQuery + CLI spawn exceeds 4s on 2-vCPU containers
     const receiptsBefore = Number((await regQuery<{ n: number }>(
       'SELECT COUNT(*) AS n FROM registry_files WHERE repo_id = @r', { r: REPO }))[0]!.n);
@@ -294,8 +284,7 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 120_000);
 
-  it('F2: dies mid-graph-push — receipts bound the remainder', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('F2: dies mid-graph-push — receipts bound the remainder', async () => {
     fs.appendFileSync(path.join(dir, 'm0.ts'), '// f2\n');
     fs.appendFileSync(path.join(dir, 'm1.ts'), '// f2\n');
     fs.appendFileSync(path.join(dir, 'm2.ts'), '// f2\n');
@@ -305,8 +294,7 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 120_000);
 
-  it('F3: dies between pushes — the registry wall drives the heal', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('F3: dies between pushes — the registry wall drives the heal', async () => {
     fs.appendFileSync(path.join(dir, 'm1.ts'), '// f3\n');
     const before = Number((await regQuery<{ n: number }>(
       "SELECT COUNT(*) AS n FROM registry_files WHERE repo_id = @r", { r: REPO }))[0]!.n);
@@ -319,8 +307,7 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 120_000);
 
-  it('F4: dies mid-registry-push — atomic groups, receipts exact', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('F4: dies mid-registry-push — atomic groups, receipts exact', async () => {
     fs.appendFileSync(path.join(dir, 'm0.ts'), '// f4\n');
     fs.appendFileSync(path.join(dir, 'm2.ts'), '// f4\n');
     const r = await runCli({ SPANNERCG_TEST_CRASH_AT: 'registry-request:2' });
@@ -329,8 +316,7 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 120_000);
 
-  it('F5: dies before the commit point — next run no-ops and flips', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('F5: dies before the commit point — next run no-ops and flips', async () => {
     fs.appendFileSync(path.join(dir, 'm0.ts'), '// f5\n');
     const r = await runCli({ SPANNERCG_TEST_CRASH_AT: 'before-commit' });
     expect(r.code).toBe(43);
@@ -345,8 +331,7 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     expect(shaAfter).toBe(shaBefore); // same target sha — F5 crashed AFTER data, sha flip is the only delta
   }, 120_000);
 
-  it('F6: the SIGSTOP zombie — fenced on resume, successor owns the world', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('F6: the SIGSTOP zombie — fenced on resume, successor owns the world', async () => {
     clearHold();
     fs.appendFileSync(path.join(dir, 'm1.ts'), '// f6\n');
     const a = spawnCli({ SPANNERCG_TEST_HOLD_AT: 'graph-slab' });
@@ -366,8 +351,7 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 180_000);
 
-  it('F7: claim race — the held claimant excludes, release converges', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('F7: claim race — the held claimant excludes, release converges', async () => {
     clearHold();
     fs.appendFileSync(path.join(dir, 'm2.ts'), '// f7\n');
     const a = spawnCli({ SPANNERCG_TEST_HOLD_AT: 'after-plan' });
@@ -381,8 +365,7 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 120_000);
 
-  it('F9: repeated FAILED is a queryable pattern, then heals', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('F9: repeated FAILED is a queryable pattern, then heals', async () => {
     fs.appendFileSync(path.join(dir, 'm0.ts'), '// f9\n');
     for (let i = 0; i < 2; i++) {
       const r = await runCli({ SPANNERCG_TEST_REGISTRY_FAIL_AFTER: '0' });
@@ -395,12 +378,11 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 120_000);
 
-  it('F10: registry unreachable at start — hard refusal, graph untouched', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('F10: registry unreachable at start — hard refusal, graph untouched', async () => {
     fs.appendFileSync(path.join(dir, 'm1.ts'), '// f10\n');
-    const g = SpannerStore.open(omniGraphConfig(graphDb));
+    const g = SpannerStore.open(workerGraphConfig(graphDb));
     const before = await g.getNodeAndEdgeCount();
-    const r = await runCli({ SPANNERCG_SPANNER_ENDPOINT: 'localhost:1' });
+    const r = await runCli({ SPANNERCG_URL: 'http://localhost:1' });
     // The contract is behavioral, not textual (the soft-warn line can be
     // swallowed by output buffering under parallel-suite load): no push may
     // have happened, and the graph must be untouched (asserted below).
@@ -411,14 +393,11 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 120_000);
 
-  it('#38: out-of-band damage — sync is blind (as designed); drop-repo + index rebuilds', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('#38: out-of-band damage — sync is blind (as designed); drop-repo + index rebuilds', async () => {
     // Damage: delete one file's graph nodes, KEEP its files marker — the
     // state fingerprint diffs are structurally blind to.
-    const mod = loadSpannerModule();
-    const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
-    const gdb = client.instance('default').database(graphDb);
-    const [nodeRows] = await gdb.run({ sql: "SELECT id FROM nodes WHERE file_path = 'm0.ts'", json: true });
+    const gdb = workerDatabase(graphDb);
+    const [nodeRows] = await gdb.run({ sql: "SELECT id FROM nodes WHERE file_path = 'm0.ts'" });
     expect(nodeRows.length).toBeGreaterThan(0);
     await gdb.runTransactionAsync(async (txn) => {
       txn.deleteRows('nodes', (nodeRows as Array<{ id: string }>).map((n) => [n.id]));
@@ -427,12 +406,10 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     const plain = await runCli();
     expect(plain.code).toBe(0);
     expect(plain.out).toMatch(/already up to date|pushed 0|unchanged\)/); // blind, as designed
-    const damaged = await gdb.run({ sql: "SELECT COUNT(*) AS n FROM nodes WHERE file_path = 'm0.ts'", json: true });
+    const damaged = await gdb.run({ sql: "SELECT COUNT(*) AS n FROM nodes WHERE file_path = 'm0.ts'" });
     expect(Number((damaged[0] as Array<{ n: number }>)[0]!.n)).toBe(0);
     // Close BEFORE the drop — the database is about to be destroyed and
     // recreated; stale session pools would poison the post-rebuild query.
-    await gdb.close();
-    client.close();
     // The repair ritual that replaced --force-full: drop the repo (graph DB +
     // registry rows; the committed identity survives), then index from
     // scratch — no rebind step exists in the machine-config-only model.
@@ -441,22 +418,16 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     expectCleanBinding();
     const rebuilt = await runCli({}, ['index']);
     expect(rebuilt.code, rebuilt.out).toBe(0);
-    const client2 = loadSpannerClient(loadSpannerModule(), 'default', OMNI_ENDPOINT);
-    const gdb2 = client2.instance('default').database(graphDb);
-    const repaired = await gdb2.run({ sql: "SELECT COUNT(*) AS n FROM nodes WHERE file_path = 'm0.ts'", json: true });
+    const gdb2 = workerDatabase(graphDb);
+    const repaired = await gdb2.run({ sql: "SELECT COUNT(*) AS n FROM nodes WHERE file_path = 'm0.ts'" });
     expect(Number((repaired[0] as Array<{ n: number }>)[0]!.n)).toBeGreaterThan(0);
-    await gdb2.close();
-    client2.close();
     await convergedOracle();
   }, 240_000);
 
-  it('#37: artifact-less sync over a SCIP-covered graph is refused (exit 1) even with stale local stamps', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('#37: artifact-less sync over a SCIP-covered graph is refused (exit 1) even with stale local stamps', async () => {
     // Stamp remote m0.ts AND a stale local stamp on m1.ts so the old
     // `localHasScip` proxy would have silently bypassed the guard.
-    const mod = loadSpannerModule();
-    const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
-    const gdb = client.instance('default').database(graphDb);
+    const gdb = workerDatabase(graphDb);
     const { createDatabase } = await import('../src/db/sqlite-adapter');
     const setLocalStamp = (filePath: string, hash: string | null) => {
       const { db } = createDatabase(path.join(dir, '.spannercg', 'spannercg.db'));
@@ -487,17 +458,12 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
         txn.update('files', { path: 'm1.ts', scip_doc_hash: null });
         await txn.commit();
       }).catch(() => undefined);
-      await gdb.close();
-      client.close();
     }
     await convergedOracle();
   }, 120_000);
 
-  it('#37b: sync --no-local-state fails fast before hydration (exit 1) and forwards --no-scip-guard', async (ctx) => {
-    await requireOrSkipOmni(ctx);
-    const mod = loadSpannerModule();
-    const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
-    const gdb = client.instance('default').database(graphDb);
+  it('#37b: sync --no-local-state fails fast before hydration (exit 1) and forwards --no-scip-guard', async () => {
+    const gdb = workerDatabase(graphDb);
     const m0Path = path.join(dir, 'm0.ts');
     const origM0 = fs.readFileSync(m0Path, 'utf8');
     try {
@@ -520,7 +486,6 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
       // Remote m0.ts must remain untouched after refusal.
       const [afterRefusal] = await gdb.run({
         sql: "SELECT scip_doc_hash FROM files WHERE path = 'm0.ts'",
-        json: true,
       });
       expect((afterRefusal as Array<{ scip_doc_hash: string | null }>)[0]?.scip_doc_hash).toBe('deadbeef');
 
@@ -529,7 +494,6 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
       expect(acked.code, acked.out).toBe(0);
       const [afterAck] = await gdb.run({
         sql: "SELECT scip_doc_hash FROM files WHERE path = 'm0.ts'",
-        json: true,
       });
       expect((afterAck as Array<{ scip_doc_hash: string | null }>)[0]?.scip_doc_hash ?? null).toBeNull();
     } finally {
@@ -538,17 +502,12 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
         txn.update('files', { path: 'm1.ts', scip_doc_hash: null });
         await txn.commit();
       }).catch(() => undefined);
-      await gdb.close();
-      client.close();
     }
     await convergedOracle();
   }, 180_000);
 
-  it('#37c: artifact_policy=required allows --no-scip-guard for one run and stays required', async (ctx) => {
-    await requireOrSkipOmni(ctx);
-    const mod = loadSpannerModule();
-    const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
-    const rdb = client.instance('default').database(regDb);
+  it('#37c: artifact_policy=required allows --no-scip-guard for one run and stays required', async () => {
+    const rdb = workerDatabase(regDb);
     try {
       await rdb.runTransactionAsync(async (txn) => {
         txn.update('repos', { repo_id: REPO, artifact_policy: 'required' });
@@ -565,7 +524,6 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
       const [rows] = await rdb.run({
         sql: 'SELECT artifact_policy FROM repos WHERE repo_id = @r',
         params: { r: REPO },
-        json: true,
       });
       expect((rows as Array<{ artifact_policy: string }>)[0]?.artifact_policy).toBe('required');
     } finally {
@@ -573,15 +531,12 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
         txn.update('repos', { repo_id: REPO, artifact_policy: 'optional' });
         await txn.commit();
       }).catch(() => undefined);
-      await rdb.close();
-      client.close();
     }
     await convergedOracle();
   }, 180_000);
 
-  it('F11: purge removes one repo bottom-up, neighbors untouched', async (ctx) => {
-    await requireOrSkipOmni(ctx);
-    const reg = RegistryStore.open(omniRegistryCoords(regDb));
+  it('F11: purge removes one repo bottom-up, neighbors untouched', async () => {
+    const reg = RegistryStore.open(workerRegistryCoords(regDb));
     try {
       await reg.ensureRepo('acme/neighbor', { graphDatabase: 'cg-n' });
       await reg.purgeRepo(REPO);
@@ -600,8 +555,7 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 180_000);
 
-  it('#58: onboarding gate — DONE refuses index, drop-repo reopens, interrupted resumes', async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  it('#58: onboarding gate — DONE refuses index, drop-repo reopens, interrupted resumes', async () => {
     // F11 left the repo rebuilt and DONE: `index` must refuse with the
     // rebuild guidance instead of silently re-running the whole pipeline.
     const gated = await runCli({}, ['index']);

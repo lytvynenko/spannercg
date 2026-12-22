@@ -50,7 +50,7 @@ async function makeData(over: { repoId?: string; dominantPath?: string; events?:
     indexedAtMs: NOW - 3600_000, schemaVersion: 25,
   };
   const src: PortalSources = {
-    instance: { project: 'acme-prod', instance: 'cg-omni', registryDatabase: 'codegraph-registry' },
+    instance: { label: 'cg.acme.workers.dev', registryDatabase: 'codegraph-registry' },
     nowMs: NOW,
     listRepos: async () => [row],
     listRecentJobs: async () => [j],
@@ -78,7 +78,7 @@ describe('renderPortal', () => {
     expect(html).toContain('Healthy');
     expect(html).toContain('12,345'); // grouped node count
     expect(html).toContain('72.4%'); // 21000 scip / 29000 scoped provenance total = 72.4%
-    expect(html).toContain('cg-omni');
+    expect(html).toContain('cg.acme.workers.dev');
     // unresolved-references row: count folds open into the top contributors,
     // with a styled hover tip (data-tip, not native title) on the label
     expect(html).toContain('Unresolved references');
@@ -173,8 +173,7 @@ describe('renderPortal', () => {
   it('shows an empty-state when the instance has no repos', async () => {
     const empty: PortalData = {
       instance: {
-        backend: 'cloud',
-        project: 'p', instance: 'cg-omni', registryDatabase: 'codegraph-registry',
+        label: 'cg.acme.workers.dev', registryDatabase: 'codegraph-registry',
         edition: null, processingUnits: null, repoCount: 0, totalNodes: 0,
         totalEdges: 0, totalFiles: 0, totalIndexedBytes: 0,
         reposByStatus: { indexing: 0, healthy: 0, stale: 0, failed: 0, never: 0, wedged: 0 },
@@ -184,20 +183,5 @@ describe('renderPortal', () => {
     const html = renderPortal(empty);
     expect(html).toContain('No repositories indexed on this instance yet');
     expect(html).toContain('spannercg index');
-  });
-
-  it('renders local Spanner Omni instance bar as "omni @ <endpoint> / <catalog> · OMNI" without synthetic project', async () => {
-    const data = await makeData();
-    data.instance.backend = 'omni';
-    data.instance.endpoint = 'localhost:15000';
-    data.instance.project = null;
-    data.instance.instance = 'default';
-    data.instance.edition = 'OMNI';
-
-    const html = renderPortal(data);
-    expect(html).toContain('<title>SpannerCG — omni @ localhost:15000</title>');
-    expect(html).toContain('omni @ localhost:15000');
-    expect(html).toContain('· OMNI');
-    expect(html).not.toContain('/ default</span>');
   });
 });

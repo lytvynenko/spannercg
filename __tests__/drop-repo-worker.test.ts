@@ -7,8 +7,7 @@
  */
 
 /**
- * drop-repo — integration against a REAL local Spanner endpoint (Omni).
- * Gate: SPANNERCG_OMNI_ENDPOINT=host:port (skipped otherwise).
+ * drop-repo — integration against a REAL local Spanner endpoint (the local Worker).
  *
  * Verifies the whole P6 contract:
  *  - every registry table is emptied for the repo (files/defs/refs/jobs/
@@ -25,7 +24,7 @@
  *    killed-mid-drop shape (registry purged, DB already gone).
  */
 
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -33,7 +32,7 @@ import { SpannerStore } from '../src/db/spanner-store';
 import { RegistryStore, type RegistryFileBundle } from '../src/registry/registry-store';
 import { planDropRepo, executeDropRepo } from '../src/registry/drop-repo';
 import { JobLedger, newJobId } from '../src/registry/job-ledger';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { workerGraphConfig } from './helpers/worker-test-env';
 
 const RUN = Date.now().toString(36);
 const REG_DB = `cg-dropreg-${RUN}`;
@@ -42,7 +41,7 @@ const GRAPH_B = `cg-dropb-${RUN}`;
 const REPO_A = 'acme/serviceA';
 const REPO_B = 'acme/serviceB';
 
-const cfg = (database: string) => omniGraphConfig(database);
+const cfg = (database: string) => workerGraphConfig(database);
 
 const hash = (s: string): Buffer => Buffer.from(s.padEnd(32, '0').slice(0, 32));
 
@@ -108,9 +107,8 @@ let reg: RegistryStore | undefined;
 let repoDir: string | undefined;
 let legacyDir: string | undefined;
 
-describeOmni('drop-repo against real Omni', () => {
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+describe('drop-repo against the local Worker', () => {
+  beforeAll(async () => {
     reg = await RegistryStore.openOrCreate(cfg(REG_DB));
     await seedRepo(reg, REPO_A, GRAPH_A, 'a');
     await seedRepo(reg, REPO_B, GRAPH_B, 'b');
@@ -127,8 +125,8 @@ describeOmni('drop-repo against real Omni', () => {
     fs.writeFileSync(path.join(legacyDir, 'spannercg.json'), JSON.stringify({
       repoId: REPO_B,
       exclude: ['**/testData/'],
-      spanner: { instance: 'default', database: GRAPH_B, gcpProjectId: 'default', endpoint: OMNI_ENDPOINT },
-      registry: { instance: 'default', database: REG_DB, repoId: REPO_B, endpoint: OMNI_ENDPOINT },
+      spanner: { instance: 'default', database: GRAPH_B },
+      registry: { instance: 'default', database: REG_DB, repoId: REPO_B },
     }, null, 2));
   }, 120_000);
 
@@ -165,7 +163,6 @@ describeOmni('drop-repo against real Omni', () => {
     const result = await executeDropRepo({
       reg: reg!,
       openGraph: async (db) => SpannerStore.open(cfg(db)),
-      createGraph: async (db) => SpannerStore.create(cfg(db)),
       plan,
       unbindRoot: repoDir!,
     });
@@ -176,19 +173,8 @@ describeOmni('drop-repo against real Omni', () => {
 
     // Registry: every table empty for A, including the job cascade.
     expect(await repoRowCounts(reg!, REPO_A)).toEqual({ repos: 0, files: 0, defs: 0, refs: 0, jobs: 0, events: 0 });
-    // Graph DB: durably neutralized. Absent is the real-Spanner outcome; on
-    // Omni's lazy teardown the name can flicker back briefly as an EMPTY
-    // shell after the zombie-burn's final drop — the stable property to pin
-    // is "no old data and no stale fence", never "name absent right now".
-    const gone = SpannerStore.open(cfg(GRAPH_A));
-    try {
-      expect((await gone.getNodeAndEdgeCount()).nodes).toBe(0);
-      expect(await gone.getMetadata(`writer_epoch:${REPO_A}`)).toBeNull();
-    } catch (err) {
-      const code = (err as { grpcCode?: number; code?: number }).grpcCode ?? (err as { code?: number }).code;
-      expect(code).toBe(5); // NOT_FOUND: fully absent
-    }
-    await gone.close().catch(() => undefined);
+    // Graph DB: gone.
+    await expect(SpannerStore.open(cfg(GRAPH_A)).getMetadata('schema_version')).rejects.toMatchObject({ grpcCode: 5 });
     // Neighbor: fully intact.
     expect(await repoRowCounts(reg!, REPO_B)).toMatchObject({ repos: 1, files: 3, defs: 6, refs: 3 });
     const gb = SpannerStore.open(cfg(GRAPH_B));
@@ -206,26 +192,11 @@ describeOmni('drop-repo against real Omni', () => {
     const result = await executeDropRepo({
       reg: reg!,
       openGraph: async (db) => SpannerStore.open(cfg(db)),
-      createGraph: async (db) => SpannerStore.create(cfg(db)),
       plan,
       unbindRoot: repoDir!,
     });
     expect(result.registry).toBeNull();          // nothing left to purge
-    // The DB is already gone; endpoints differ on whether dropping a missing
-    // database reports OK (Omni) or NOT_FOUND (typical real Spanner). Either
-    // way the contract holds: it converged, and the DB is absent.
-    expect(['dropped', 'not-found']).toContain(result.graphDatabase);
-    // Same stable-property check as the first scenario: absent, or (Omni's
-    // lazy-teardown flicker) a transiently-answering EMPTY shell.
-    const stillGone = SpannerStore.open(cfg(GRAPH_A));
-    try {
-      expect((await stillGone.getNodeAndEdgeCount()).nodes).toBe(0);
-      expect(await stillGone.getMetadata(`writer_epoch:${REPO_A}`)).toBeNull();
-    } catch (err) {
-      const code = (err as { grpcCode?: number; code?: number }).grpcCode ?? (err as { code?: number }).code;
-      expect(code).toBe(5); // NOT_FOUND: fully absent
-    }
-    await stillGone.close().catch(() => undefined);
+    expect(result.graphDatabase).toBe('not-found');
     expect(result.unboundKeys).toEqual([]);      // still nothing to unbind — no coordinate keys, ever
     // The re-run leaves the committed identity/corpus file exactly as-is.
     const cfgAfter = JSON.parse(fs.readFileSync(path.join(repoDir!, 'spannercg.json'), 'utf8'));
@@ -242,7 +213,7 @@ describeOmni('drop-repo against real Omni', () => {
     expect(livePlan.liveWriter).not.toBeNull();
     await expect(executeDropRepo({
       reg: reg!, openGraph: async (db) => SpannerStore.open(cfg(db)),
-      createGraph: async (db) => SpannerStore.create(cfg(db)), plan: livePlan, unbindRoot: legacyDir!,
+      plan: livePlan, unbindRoot: legacyDir!,
     })).rejects.toThrow(/indexing run is active/i);
     // Neighbor untouched by the refused attempt — including the local file:
     // a refusal must not strip anything.
@@ -257,7 +228,7 @@ describeOmni('drop-repo against real Omni', () => {
     expect(donePlan.liveWriter).toBeNull();
     const result = await executeDropRepo({
       reg: reg!, openGraph: async (db) => SpannerStore.open(cfg(db)),
-      createGraph: async (db) => SpannerStore.create(cfg(db)), plan: donePlan, unbindRoot: legacyDir!,
+      plan: donePlan, unbindRoot: legacyDir!,
     });
     expect(result.graphDatabase).toBe('dropped');
     expect(await repoRowCounts(reg!, REPO_B)).toEqual({ repos: 0, files: 0, defs: 0, refs: 0, jobs: 0, events: 0 });

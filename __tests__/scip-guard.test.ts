@@ -7,7 +7,7 @@
  */
 
 /**
- * Run-level SCIP downgrade guard + recovery tests (no Omni required):
+ * Run-level SCIP downgrade guard + recovery tests (no Worker required):
  *   1. Unit tests for `assertScipRunPolicy`, `isScipGuardError`,
  *      `getUncoveredFiles`, and `deleteResolverEdgesFromFiles`.
  *   2. Real `CodeGraph` lifecycle tests:
@@ -354,13 +354,13 @@ describe('scip-guard real lifecycle', () => {
     expect(internal.queries.getUncoveredFiles(['a.ts', 'b.ts'])).toEqual(['a.ts']); // b.ts still stamped
 
     const savedEnv = {
-      SPANNERCG_SPANNER_BACKEND: process.env.SPANNERCG_SPANNER_BACKEND,
+      SPANNERCG_URL: process.env.SPANNERCG_URL,
       SPANNERCG_SPANNER_DATABASE: process.env.SPANNERCG_SPANNER_DATABASE,
-      SPANNERCG_SPANNER_ENDPOINT: process.env.SPANNERCG_SPANNER_ENDPOINT,
+      SPANNERCG_TOKEN: process.env.SPANNERCG_TOKEN,
     };
-    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
+    process.env.SPANNERCG_URL = 'http://127.0.0.1:1';
     process.env.SPANNERCG_SPANNER_DATABASE = 'cg-unit-mock';
-    process.env.SPANNERCG_SPANNER_ENDPOINT = '127.0.0.1:15000';
+    process.env.SPANNERCG_TOKEN = 'unit';
     internal.spannerStore = { scipCoverageExists: async () => true };
     try {
       await expect(cg.pushToSpanner()).rejects.toThrow(ScipGuardError);
@@ -491,9 +491,9 @@ describe('scip-guard real lifecycle', () => {
     const holder = new FileLock(path.join(getCodeGraphDir(dir), 'spannercg.lock'));
     holder.acquire();
     const savedEnv = {
-      SPANNERCG_SPANNER_BACKEND: process.env.SPANNERCG_SPANNER_BACKEND,
+      SPANNERCG_URL: process.env.SPANNERCG_URL,
       SPANNERCG_SPANNER_DATABASE: process.env.SPANNERCG_SPANNER_DATABASE,
-      SPANNERCG_SPANNER_ENDPOINT: process.env.SPANNERCG_SPANNER_ENDPOINT,
+      SPANNERCG_TOKEN: process.env.SPANNERCG_TOKEN,
     };
     try {
       // Lock-skipped sync({ scipIndexPath }) must reset runCarriedScip to false
@@ -503,9 +503,9 @@ describe('scip-guard real lifecycle', () => {
       expect(internal.runCarriedScip).toBe(false);
 
       // Pushing after a lock-skipped --scip run must be refused by the guard.
-      process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
+      process.env.SPANNERCG_URL = 'http://127.0.0.1:1';
       process.env.SPANNERCG_SPANNER_DATABASE = 'cg-unit-mock';
-      process.env.SPANNERCG_SPANNER_ENDPOINT = '127.0.0.1:15000';
+      process.env.SPANNERCG_TOKEN = 'unit';
       internal.spannerStore = { scipCoverageExists: async () => true };
       await expect(cg.pushToSpanner()).rejects.toThrow(ScipGuardError);
 
@@ -554,13 +554,13 @@ describe('scip-guard real lifecycle', () => {
 
     // Pushing after a rejected --scip sync must be refused by the guard.
     const savedEnv = {
-      SPANNERCG_SPANNER_BACKEND: process.env.SPANNERCG_SPANNER_BACKEND,
+      SPANNERCG_URL: process.env.SPANNERCG_URL,
       SPANNERCG_SPANNER_DATABASE: process.env.SPANNERCG_SPANNER_DATABASE,
-      SPANNERCG_SPANNER_ENDPOINT: process.env.SPANNERCG_SPANNER_ENDPOINT,
+      SPANNERCG_TOKEN: process.env.SPANNERCG_TOKEN,
     };
-    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
+    process.env.SPANNERCG_URL = 'http://127.0.0.1:1';
     process.env.SPANNERCG_SPANNER_DATABASE = 'cg-unit-mock';
-    process.env.SPANNERCG_SPANNER_ENDPOINT = '127.0.0.1:15000';
+    process.env.SPANNERCG_TOKEN = 'unit';
     internal.spannerStore = { scipCoverageExists: async () => true };
     try {
       await expect(cg.pushToSpanner()).rejects.toThrow(ScipGuardError);
@@ -610,11 +610,11 @@ describe('scip-guard real lifecycle', () => {
   }
   async function expectPushRefused(cg: CodeGraph): Promise<void> {
     const internal = cg as unknown as { spannerStore: { scipCoverageExists(): Promise<boolean> } | null };
-    const keys = ['SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_ENDPOINT'] as const;
+    const keys = ['SPANNERCG_URL', 'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_TOKEN'] as const;
     const saved = keys.map((k) => process.env[k]);
-    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
+    process.env.SPANNERCG_URL = 'http://127.0.0.1:1';
     process.env.SPANNERCG_SPANNER_DATABASE = 'cg-unit-mock';
-    process.env.SPANNERCG_SPANNER_ENDPOINT = '127.0.0.1:15000';
+    process.env.SPANNERCG_TOKEN = 'unit';
     internal.spannerStore = { scipCoverageExists: async () => true };
     try {
       await expect(cg.pushToSpanner()).rejects.toThrow(ScipGuardError);

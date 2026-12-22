@@ -10,8 +10,8 @@
  * Nightly chaos soak (plan phase 4): seeded random crash points, N rounds,
  * convergence oracle after every round — zero tolerated failures. Skipped
  * unless SPANNERCG_CHAOS_RUNS is set (it is slow by design):
- *   SPANNERCG_CHAOS_RUNS=25 SPANNERCG_OMNI_ENDPOINT=localhost:15000 \
- *     npx vitest run __tests__/registry-chaos-omni.test.ts
+ *   SPANNERCG_CHAOS_RUNS=25 \
+ *     npx vitest run __tests__/registry-chaos-worker.test.ts
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawn } from 'child_process';
@@ -21,7 +21,7 @@ import * as path from 'path';
 import { CodeGraph } from '../src/index';
 import { RegistryStore } from '../src/registry/registry-store';
 import { SpannerStore } from '../src/db/spanner-store';
-import { OMNI_ENDPOINT, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig } from './helpers/worker-test-env';
 
 const RUNS = Number(process.env.SPANNERCG_CHAOS_RUNS ?? 0);
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
@@ -49,9 +49,9 @@ function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     // Cloud coordinates live OFF-repo (machine-config-only model): the
     // committed spannercg.json carries only { repoId }; children get the
     // graph target and the registry stage pinned via env.
-    SPANNERCG_SPANNER_BACKEND: 'omni',
+    SPANNERCG_URL: WORKER_URL,
     SPANNERCG_SPANNER_DATABASE: graphDb,
-    SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+    SPANNERCG_TOKEN: WRITE_TOKEN,
     SPANNERCG_REGISTRY_DATABASE: regDb,
     SPANNERCG_REGISTRY_REPO_ID: REPO,
     SPANNERCG_JOB_TTL_MS: String(TTL_MS), SPANNERCG_PUSH_FILE_SLAB: '1',
@@ -75,9 +75,8 @@ function run(extra: Record<string, string> = {}): Promise<{ code: number | null;
   });
 }
 
-beforeAll(async (ctx) => {
+beforeAll(async () => {
   if (RUNS <= 0) return;
-  await requireOrSkipOmni(ctx);
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-chaos-'));
   const suffix = process.pid % 10000;
   graphDb = `cg-it-chaos-${suffix}`;
@@ -99,7 +98,7 @@ beforeAll(async (ctx) => {
 afterAll(async () => {
   if (!dir) return;
   for (const [Store, db] of [[RegistryStore, regDb], [SpannerStore, graphDb]] as const) {
-    const st = (Store as typeof RegistryStore).open(omniGraphConfig(db));
+    const st = (Store as typeof RegistryStore).open(workerGraphConfig(db));
     await st.dropDatabase().catch(() => undefined);
     await st.close().catch(() => undefined);
   }

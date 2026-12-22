@@ -26,7 +26,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ['22.16.0', 24, 26]
+        # The CLI runs on 22.16; the local Worker the tests start needs 22.19.
+        node: [22, 24, 26]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,68 +39,28 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          npm ci
+          npm ci --prefix worker
+
+      - name: Typecheck the Worker
+        run: npm run typecheck --prefix worker
 
       - name: Build TypeScript & copy assets
         run: npm run build
 
-      - name: Run unit test suite & v8 coverage on Omni modules
+      - name: Run the tests, against a local Worker, with v8 coverage
         run: npx vitest run --coverage --maxWorkers=2 --minWorkers=1
 
-  omni-integration:
-    name: Spanner Omni Integration (${{ matrix.omni_tag }})
+  oldest-node:
+    name: Build & start on the oldest supported Node
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        omni_tag: ['2026.r4-lts.1', '2026.r5']
+    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22.16.0'
           cache: 'npm'
-
-      - name: Install dependencies & build
-        run: |
-          npm ci
-          npm run build
-
-      - name: Verify linux/amd64 runner architecture, start Spanner Omni (${{ matrix.omni_tag }}), & wait for readiness (180s cap)
-        run: bash scripts/ci/omni-start.sh "${{ matrix.omni_tag }}"
-
-      - name: Run 19 deterministic Omni integration suites sequentially
-        env:
-          SPANNERCG_OMNI_ENDPOINT: 127.0.0.1:15000
-          SPANNERCG_OMNI_REQUIRED: '1'
-        run: |
-          npx vitest run __tests__/*-omni.test.ts \
-            --exclude __tests__/registry-chaos-omni.test.ts \
-            --fileParallelism=false \
-            --maxWorkers=1 \
-            --testTimeout=120000 \
-            --hookTimeout=180000 \
-            --reporter=default \
-            --reporter=json \
-            --outputFile=omni-results.json
-
-      - name: Verify omni-results.json top-level & per-file gates
-        run: node scripts/ci/omni-gate.cjs omni-results.json deterministic-19
-
-      - name: Collect Spanner Omni container logs on failure
-        if: failure()
-        run: docker logs spannercg-omni > omni-container.log 2>&1 || true
-
-      - name: Upload failure diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: omni-diagnostics-${{ matrix.omni_tag }}
-          path: |
-            omni-container.log
-            omni-results.json
-          if-no-files-found: ignore
+      - run: npm ci
+      - run: node dist/bin/codegraph.js --version

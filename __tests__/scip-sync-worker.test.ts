@@ -7,17 +7,16 @@
  */
 
 /**
- * Omni-gated integration: the full writer loop — index --scip → push →
- * mutate → sync --scip → push — against a REAL local Spanner Omni, verifying
+ * the local Worker-gated integration: the full writer loop — index --scip → push →
+ * mutate → sync --scip → push — against a REAL the local Worker, verifying
  * what a reader would be served remotely (edge present, compiler-verified,
  * exactly once).
  *
- * Runs only when SPANNERCG_OMNI_ENDPOINT is set (e.g. localhost:15000) and
- * the endpoint is reachable; skipped everywhere else, so CI without an Omni
+ * the endpoint is reachable; skipped everywhere else, so CI without an the local Worker
  * container is unaffected. Uses a throwaway database, dropped afterward.
  */
 
-import { it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -26,10 +25,9 @@ import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import { SpannerStore } from '../src/db/spanner-store';
 import { pushGraphToSpanner } from '../src/db/spanner-push';
 import type { QueryBuilder } from '../src/db/queries';
-import { describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { workerGraphConfig } from './helpers/worker-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
   await initGrammars();
   await loadAllGrammars();
 });
@@ -51,11 +49,11 @@ function doc(rel: string, parts: number[][]): number[] { return lenDelim(2, [...
 
 const SYM = { greet: 'scip-x npm t 1 `a.ts`/greet().', hello: 'scip-x npm t 1 `b.ts`/hello().' };
 
-describeOmni('sync --scip against local Omni (integration)', () => {
+describe('sync --scip against the local Worker (integration)', () => {
   it('writer loop: index+push, mutate, sync+push — reader sees exactly one fresh scip edge', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-omni-it-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-worker-it-'));
     const dbName = `cg-it-scipsync-${process.pid % 10000}`;
-    const cfg = omniGraphConfig(dbName);
+    const cfg = workerGraphConfig(dbName);
 
     const writeScip = (helloLine: number, callLine: number) => {
       const buf = Buffer.from([
@@ -76,7 +74,7 @@ describeOmni('sync --scip against local Omni (integration)', () => {
       const raw = (queries as unknown as { db: Parameters<typeof pushGraphToSpanner>[0]['raw'] }).db;
 
       store = await SpannerStore.create(cfg);
-      await pushGraphToSpanner({ raw, queries, store, projectRoot: dir, full: true });
+      await pushGraphToSpanner({ raw, queries, store, projectRoot: dir });
 
       // mutate: shift b.ts by one line; regenerate the corpus like CI would
       fs.writeFileSync(path.join(dir, 'b.ts'), "// v2\nimport { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n");

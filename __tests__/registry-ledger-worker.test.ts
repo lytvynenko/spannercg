@@ -7,25 +7,24 @@
  */
 
 /**
- * Registry phase 3: the job ledger against local Omni — claim semantics,
+ * Registry phase 3: the job ledger against the local Worker — claim semantics,
  * takeover with planned-heal capture, predicated self-fencing, the guarded
  * commit point, and artifact-policy self-configuration. TTL compressed to
  * seconds via SPANNERCG_JOB_TTL_MS so takeover is testable in-suite.
  */
-import { it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import { RegistryStore } from '../src/registry/registry-store';
 import { JobLedger, HeartbeatRunner, newJobId } from '../src/registry/job-ledger';
-import { describeOmni, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
+import { workerRegistryCoords } from './helpers/worker-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
 });
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-describeOmni('job ledger against local Omni', () => {
+describe('job ledger against the local Worker', () => {
   it('claim, exclusion, adoption, takeover+heal, fencing, commit point, artifact policy', async () => {
-    const cfg = omniRegistryCoords(`cg-it-ledger-${process.pid % 10000}`);
+    const cfg = workerRegistryCoords(`cg-it-ledger-${process.pid % 10000}`);
     const store = await RegistryStore.create(cfg);
     const TTL = 5_000; // compressed
     const ledger = new (JobLedger as unknown as new (s: RegistryStore, ttl: number) => JobLedger)(store, TTL);

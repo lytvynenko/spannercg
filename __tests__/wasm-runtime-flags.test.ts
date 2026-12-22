@@ -68,25 +68,6 @@ describe('NODE_RUNTIME_FLAGS', () => {
     expect(res.stderr).not.toMatch(/ExperimentalWarning/);
   });
 
-  it('suppresses gcp-metadata\'s off-GCP MetadataLookupWarning on this runtime', () => {
-    // The Spanner auth chain probes the GCE metadata server; off-GCP the probe
-    // fails by design and gcp-metadata emits a loud process warning. Prove the
-    // flag launches node AND actually silences a warning emitted under that
-    // exact name, while other warnings still print.
-    expect(NODE_RUNTIME_FLAGS).toContain('--disable-warning=MetadataLookupWarning');
-    const res = spawnSync(
-      process.execPath,
-      [...NODE_RUNTIME_FLAGS, '-e',
-        "process.emitWarning('probe failed', 'MetadataLookupWarning');" +
-        "process.emitWarning('still visible', 'SomeOtherWarning');" +
-        "setTimeout(() => process.exit(0), 50)"],
-      { encoding: 'utf8' }
-    );
-    expect(res.status, res.stderr).toBe(0);
-    expect(res.stderr).not.toMatch(/MetadataLookupWarning/);
-    expect(res.stderr).toMatch(/SomeOtherWarning/);
-  });
-
   it('is empty on nodes too old for --disable-warning (fatal "bad option" there)', () => {
     expect(nodeRuntimeFlagsFor('20.10.0')).toEqual([]);
     expect(nodeRuntimeFlagsFor('21.2.0')).toEqual([]);

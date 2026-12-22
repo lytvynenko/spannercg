@@ -7,8 +7,7 @@
  */
 
 /**
- * Stored source bodies over a REAL Spanner endpoint (Omni) — E3 / task #54.
- * Gate: SPANNERCG_OMNI_ENDPOINT=host:port (skipped otherwise).
+ * Stored source bodies over a REAL Spanner endpoint (the local Worker) — E3 / task #54.
  *
  * Proves the checkout-free serving contract that motivated the whole feature:
  * an index push stores each file's raw body, and a consumer with the graph
@@ -23,14 +22,14 @@
  * registry (repoId → graph database) with registry coordinates from env.
  */
 
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { SpannerStore } from '../src/db/spanner-store';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig } from './helpers/worker-test-env';
 
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
 
@@ -38,26 +37,22 @@ const RUN = Date.now().toString(36);
 const GRAPH_DB = `cg-storesrc-${RUN}`;
 const REG_DB = `cg-storesrcreg-${RUN}`;
 const REPO = `acme/storesrc-${RUN}`;
-const cfg = omniGraphConfig(GRAPH_DB);
+const cfg = workerGraphConfig(GRAPH_DB);
 
 const LIB = `export function fetchUser(id: string): string {\n  return decorate(id);\n}\nexport function decorate(s: string): string {\n  return validate(s) + '!';\n}\nexport function validate(s: string): string {\n  return s.trim();\n}\n`;
 
 /** Every env knob the machine-config model reads — saved, scrubbed for the
  *  suite (so the dev machine's real config can't leak in), restored after. */
-const ENV_KEYS = [
-  'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_PROJECT', 'SPANNERCG_SPANNER_INSTANCE',
-  'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_ENDPOINT',
-  'SPANNERCG_REGISTRY_PROJECT', 'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_DATABASE',
-  'SPANNERCG_REGISTRY_ENDPOINT', 'SPANNERCG_REGISTRY_REPO_ID', 'XDG_CONFIG_HOME', 'APPDATA',
+const ENV_KEYS = ['SPANNERCG_URL', 'SPANNERCG_TOKEN', 
+  'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_REGISTRY_REPO_ID', 'XDG_CONFIG_HOME', 'APPDATA',
 ] as const;
 
 let dir: string;
 let xdgHome: string;
 const saved: Record<string, string | undefined> = {};
 
-describeOmni('stored source bodies over Omni', () => {
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+describe('stored source bodies over the local Worker', () => {
+  beforeAll(async () => {
 
     // Isolate coordinate resolution: scrub env pins, point the machine config
     // at an empty home. In-process resolution and spawned children both see
@@ -88,9 +83,9 @@ describeOmni('stored source bodies over Omni', () => {
           SPANNERCG_WASM_RELAUNCHED: '1',
           SPANNERCG_TELEMETRY: '0',
           SPANNER_DISABLE_BUILTIN_METRICS: 'true',
-          SPANNERCG_SPANNER_BACKEND: 'omni',
+          SPANNERCG_URL: WORKER_URL,
           SPANNERCG_SPANNER_DATABASE: GRAPH_DB,
-          SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+          SPANNERCG_TOKEN: WRITE_TOKEN,
           SPANNERCG_REGISTRY_DATABASE: REG_DB,
           SPANNERCG_REGISTRY_REPO_ID: REPO,
         } as NodeJS.ProcessEnv,
@@ -105,8 +100,8 @@ describeOmni('stored source bodies over Omni', () => {
     // registryDatabase in process env, and deliberately NO
     // SPANNERCG_SPANNER_DATABASE pin — the graph database name must come from
     // the registry row the writer's push recorded.
-    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
-    process.env.SPANNERCG_SPANNER_ENDPOINT = OMNI_ENDPOINT;
+    process.env.SPANNERCG_URL = WORKER_URL;
+    process.env.SPANNERCG_TOKEN = WRITE_TOKEN;
     process.env.SPANNERCG_REGISTRY_DATABASE = REG_DB;
     __clearAttachCachesForTests();
   }, 120_000);
@@ -119,7 +114,7 @@ describeOmni('stored source bodies over Omni', () => {
     __clearAttachCachesForTests();
     if (!dir) return;
     for (const db of [GRAPH_DB, REG_DB]) {
-      const st = SpannerStore.open(omniGraphConfig(db));
+      const st = SpannerStore.open(workerGraphConfig(db));
       await st.dropDatabase().catch(() => undefined);
       await st.close().catch(() => undefined);
     }
@@ -197,16 +192,16 @@ describeOmni('stored source bodies over Omni', () => {
           SPANNERCG_WASM_RELAUNCHED: '1',
           SPANNERCG_TELEMETRY: '0',
           SPANNER_DISABLE_BUILTIN_METRICS: 'true',
-          SPANNERCG_SPANNER_BACKEND: 'omni',
+          SPANNERCG_URL: WORKER_URL,
           SPANNERCG_SPANNER_DATABASE: defaultDb,
-          SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+          SPANNERCG_TOKEN: WRITE_TOKEN,
           SPANNERCG_REGISTRY_DATABASE: REG_DB,
           SPANNERCG_REGISTRY_REPO_ID: defaultRepo,
         } as NodeJS.ProcessEnv,
         stdio: 'pipe',
       });
 
-      const store = SpannerStore.open(omniGraphConfig(defaultDb));
+      const store = SpannerStore.open(workerGraphConfig(defaultDb));
       try {
         const got = await store.getFileContents(['lib.ts']);
         expect(got.size).toBe(0);

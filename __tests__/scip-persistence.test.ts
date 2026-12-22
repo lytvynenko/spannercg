@@ -23,7 +23,7 @@ import type { QueryBuilder } from '../src/db/queries';
 
 beforeAll(async () => { await initGrammars(); await loadAllGrammars(); });
 
-// ---- minimal proto3 writer (same as scip-sync-omni.test.ts) ----------------
+// ---- minimal proto3 writer (same as scip-sync-worker.test.ts) ----------------
 function varint(n: number): number[] {
   const out: number[] = [];
   do { let b = n & 0x7f; n = Math.floor(n / 128); if (n > 0) b |= 0x80; out.push(b); } while (n > 0);

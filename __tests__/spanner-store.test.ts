@@ -16,12 +16,6 @@
  * and `GraphTraverser` traversals against both stores and require equal
  * results. Node/edge SETS must match exactly; ordering is compared only
  * where the driver contract promises it (kind-first edge order).
- *
- * Gated: runs against local Spanner Omni (`SPANNERCG_OMNI_ENDPOINT` /
- * `localhost:15000`) or against a Cloud Spanner test instance (needs gcloud ADC):
- *   SPANNERCG_SPANNER_TEST_INSTANCE=<instance> \
- *   SPANNERCG_SPANNER_TEST_PROJECT=<gcp-project>
- * Skips cleanly when neither is reachable (unless `SPANNERCG_OMNI_REQUIRED=1`).
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as fs from 'fs';
@@ -34,12 +28,7 @@ import type { GraphStore } from '../src/db/driver';
 import { QueryBuilder } from '../src/db/queries';
 import { GraphTraverser } from '../src/graph/traversal';
 import type { Edge, Node } from '../src/types';
-import { OMNI_ENABLED, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
-
-const REAL_INSTANCE = process.env.SPANNERCG_SPANNER_TEST_INSTANCE;
-const GCP_PROJECT = process.env.SPANNERCG_SPANNER_TEST_PROJECT;
-const USE_CLOUD = !!REAL_INSTANCE;
-const ENABLED = OMNI_ENABLED || USE_CLOUD;
+import { workerGraphConfig } from './helpers/worker-test-env';
 
 /** Deterministic-enough throwaway database id (Spanner: [a-z][a-z0-9_-]{1,28}[a-z0-9]). */
 const DB_ID = `cg-parity-${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
@@ -49,7 +38,7 @@ const edgeKey = (e: Edge) =>
 const sortedEdgeKeys = (edges: Edge[]) => edges.map(edgeKey).sort();
 const nodeIds = (nodes: Node[]) => nodes.map((n) => n.id).sort();
 
-describe.runIf(ENABLED)('SpannerStore read-path parity with SqliteStore', () => {
+describe('SpannerStore read-path parity with SqliteStore', () => {
   let tmpDir: string;
   let cg: CodeGraph;
   let sqlite: SqliteStore;
@@ -60,10 +49,7 @@ describe.runIf(ENABLED)('SpannerStore read-path parity with SqliteStore', () => 
     nodeById: Map<string, Node>;
   };
 
-  beforeAll(async (ctx) => {
-    if (!USE_CLOUD) {
-      await requireOrSkipOmni(ctx);
-    }
+  beforeAll(async () => {
     // --- 1. Fixture project, indexed into SQLite the normal way. ---
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-spanner-parity-'));
     fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
@@ -115,9 +101,7 @@ export function main(): void {
 
     // --- 2. Throwaway Spanner database with the SpannerCG schema. ---
     spanner = await SpannerStore.create(
-      USE_CLOUD
-        ? { gcpProjectId: GCP_PROJECT, instance: REAL_INSTANCE!, database: DB_ID }
-        : omniGraphConfig(DB_ID)
+      workerGraphConfig(DB_ID)
     );
 
     // --- 3. Load the graph through the REAL write path: group the
@@ -453,11 +437,10 @@ export function main(): void {
     expect(stillPending.map((r) => r.referenceName)).toEqual(['other']);
     const [tail] = await (spanner as unknown as {
       q<T>(sql: string): Promise<T[]>;
-    }).q<{ name_tail: string; failed_tail: string }>(
-      "SELECT name_tail, failed_tail FROM unresolved_refs WHERE status = 'failed'"
+    }).q<{ name_tail: string }>(
+      "SELECT name_tail FROM unresolved_refs WHERE status = 'failed'"
     );
     expect(tail?.name_tail).toBe('doThing');
-    expect(tail?.failed_tail).toBe('doThing'); // the generated NULL_FILTERED index column
 
     await spanner.deleteRefsByIds([dotted.refId, stillPending[0]!.refId]);
     expect(await spanner.getUnresolvedReferencesCount()).toBe(0);

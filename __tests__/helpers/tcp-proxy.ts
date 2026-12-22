@@ -7,29 +7,26 @@
  */
 
 import * as net from 'net';
-import { parseOmniEndpoint } from '../../src/db/connection-profile';
 
 export interface LoopbackProxy {
   readonly port: number;
-  readonly endpoint: string;
+  readonly url: string;
   /** Sever all active connections and stop listening so clients hit ECONNREFUSED. */
   pause(): Promise<void>;
-  /** Re-bind on the same loopback port and resume forwarding to targetEndpoint. */
+  /** Re-bind on the same loopback port and resume forwarding to the target. */
   resume(): Promise<void>;
   /** Permanently close the proxy. */
   close(): Promise<void>;
 }
 
 /**
- * Start an in-process loopback TCP proxy forwarding `127.0.0.1:<port>` to
- * `targetEndpoint` (`localhost:15000`). Used to simulate Spanner Omni container
- * stop (`pause()`) and restart (`resume()`) deterministically in tests without
- * killing the shared Docker container.
+ * An in-process TCP proxy in front of the test Worker, so a test can stop
+ * (`pause()`) and restart (`resume()`) "the Worker" without touching the one
+ * the other suites share.
  */
-export async function startLoopbackProxy(targetEndpoint: string): Promise<LoopbackProxy> {
-  const target = parseOmniEndpoint(targetEndpoint);
-  const targetHost = target.host === 'localhost' ? '127.0.0.1' : target.host;
-  const targetPort = target.port;
+export async function startLoopbackProxy(targetUrl: string): Promise<LoopbackProxy> {
+  const { hostname: targetHost, port } = new URL(targetUrl);
+  const targetPort = Number(port);
 
   let server: net.Server | null = null;
   let boundPort = 0;
@@ -93,8 +90,8 @@ export async function startLoopbackProxy(targetEndpoint: string): Promise<Loopba
     get port() {
       return boundPort;
     },
-    get endpoint() {
-      return `127.0.0.1:${boundPort}`;
+    get url() {
+      return `http://127.0.0.1:${boundPort}`;
     },
     pause,
     resume,

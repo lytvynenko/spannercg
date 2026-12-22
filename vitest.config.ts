@@ -22,7 +22,7 @@ export default defineConfig({
       include: [
         'src/db/connection-profile.ts',
         'src/db/spanner-client.ts',
-        'src/setup/omni.ts',
+        'src/setup/engineer.ts',
       ],
       thresholds: {
         perFile: true,

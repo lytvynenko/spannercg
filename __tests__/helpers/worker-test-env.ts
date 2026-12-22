@@ -7,102 +7,36 @@
  */
 
 /**
- * Shared test helper for local Spanner Omni integration suites (`*-omni.test.ts`).
- *
- * Rules:
- *   1. When `SPANNERCG_OMNI_ENDPOINT` and `SPANNERCG_OMNI_REQUIRED` are both
- *      unset (e.g. a fast local `npx vitest run` without a running container),
- *      `describeOmni` skips the suite cleanly via `describe.skip`.
- *   2. When `SPANNERCG_OMNI_REQUIRED=1` (CI / pre-submit) or `SPANNERCG_OMNI_ENDPOINT`
- *      is set, `requireOrSkipOmni()` runs `/grpc.health.v1.Health/Check` in
- *      `beforeAll` and FAILS HARD if the local Omni container is unreachable or
- *      not `SERVING` — eliminating silent `if (!up) return` false-green tests.
+ * Coordinates of the local Worker the integration suites (`*-worker.test.ts`)
+ * run against. vitest-global-setup.ts starts it, with in-memory databases.
  */
-
-import { describe } from 'vitest';
-import {
-  DEFAULT_OMNI_ENDPOINT,
-  parseOmniEndpoint,
-  type SpannerConnectionProfile,
-} from '../../src/db/connection-profile';
-import { ensureProfileHealthy } from '../../src/db/spanner-client';
-import type { SpannerBackendConfig, RegistryBackendConfig } from '../../src/db/spanner-config';
+import { SpannerDatabase } from '../../src/db/spanner-client';
+import type { SpannerConnectionProfile } from '../../src/db/connection-profile';
+import type { RegistryBackendConfig, SpannerBackendConfig } from '../../src/db/spanner-config';
 import type { RegistryConfig } from '../../src/registry/registry-store';
 
-export const OMNI_ENDPOINT = parseOmniEndpoint(
-  process.env.SPANNERCG_OMNI_ENDPOINT?.trim() || DEFAULT_OMNI_ENDPOINT
-).normalized;
-export const OMNI_REQUIRED = process.env.SPANNERCG_OMNI_REQUIRED === '1';
-export const OMNI_ENABLED = Boolean(process.env.SPANNERCG_OMNI_ENDPOINT?.trim() || OMNI_REQUIRED);
+export const WORKER_URL = process.env.SPANNERCG_TEST_WORKER_URL!;
+/** From worker/.dev.vars.test. */
+export const WRITE_TOKEN = 'test-write-token';
+export const READ_TOKEN = 'test-read-token';
 
-export const describeOmni = describe.runIf(OMNI_ENABLED);
-
-export function resolveTestOmniEndpoint(override?: string): string {
-  const raw = override?.trim() || OMNI_ENDPOINT;
-  return parseOmniEndpoint(raw).normalized;
+export function workerProfile(url = WORKER_URL): SpannerConnectionProfile {
+  return { url, token: WRITE_TOKEN };
 }
 
-export function omniProfile(
-  endpoint?: string
-): Extract<SpannerConnectionProfile, { backend: 'omni' }> {
-  return {
-    backend: 'omni',
-    endpoint: resolveTestOmniEndpoint(endpoint),
-    project: 'default',
-    instance: 'default',
-  };
+export function workerGraphConfig(database: string): SpannerBackendConfig {
+  return { ...workerProfile(), database };
 }
 
-export function omniGraphConfig(database: string, endpoint?: string): SpannerBackendConfig {
-  const p = omniProfile(endpoint);
-  return {
-    backend: 'omni',
-    gcpProjectId: p.project,
-    instance: p.instance,
-    database,
-    endpoint: p.endpoint,
-  };
+export function workerRegistryCoords(database?: string): RegistryConfig {
+  return { ...workerProfile(), ...(database ? { database } : {}) };
 }
 
-export function omniRegistryCoords(database?: string, endpoint?: string): RegistryConfig {
-  const p = omniProfile(endpoint);
-  return {
-    backend: 'omni',
-    gcpProjectId: p.project,
-    instance: p.instance,
-    ...(database ? { database } : {}),
-    endpoint: p.endpoint,
-  };
+export function workerRegistryConfig(database: string, repoId: string): RegistryBackendConfig {
+  return { ...workerProfile(), database, repoId };
 }
 
-export function omniRegistryConfig(
-  database: string,
-  repoId: string,
-  endpoint?: string
-): RegistryBackendConfig {
-  const p = omniProfile(endpoint);
-  return {
-    backend: 'omni',
-    gcpProjectId: p.project,
-    instance: p.instance,
-    database,
-    endpoint: p.endpoint,
-    repoId,
-  };
+/** Raw access to one database, for checks and out-of-band damage. */
+export function workerDatabase(name: string): SpannerDatabase {
+  return new SpannerDatabase(workerProfile(), name);
 }
-
-/**
- * Verify that the local Spanner Omni endpoint is reachable and `SERVING` via
- * `/grpc.health.v1.Health/Check`. Throws hard in `beforeAll` / `it` if unreachable.
- */
-export async function requireOmni(
-  ctxOrTimeout?: unknown,
-  timeoutMs = 5_000
-): Promise<string> {
-  const effectiveTimeout = typeof ctxOrTimeout === 'number' ? ctxOrTimeout : timeoutMs;
-  const profile = omniProfile();
-  await ensureProfileHealthy(profile, { timeoutMs: effectiveTimeout });
-  return profile.endpoint;
-}
-
-export const requireOrSkipOmni = requireOmni;

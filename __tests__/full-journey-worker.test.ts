@@ -7,40 +7,28 @@
  */
 
 /**
- * CLEAN-ROOM FULL JOURNEY over live Spanner Omni (§5.3.2):
- *
- *   1. `spannercg setup --backend omni`: real CLI + `runOmniSetup` against a
- *      brand-new catalog DB (`RegistryStore.openOrCreate`), plus idempotent re-run.
- *   2. `census` -> `index` (using ONLY the machine config written by `setup`,
- *      with `egress-guard.cjs` preloaded and `GOOGLE_APPLICATION_CREDENTIALS`
- *      pointing at a nonexistent file to prove zero Cloud/ADC egress).
- *   3. `status` (text + `--json`), `CodeGraph.openForQueries` attached reader,
- *      and `RepoRouter` / `ToolHandler` `spannercg_explore`.
- *   4. Live `spannercg sync` freshness: adding a new symbol (`refundCard`) and
- *      running `sync` immediately invalidates the active `RepoRouter` handle via
- *      `repos.updated_at` without restarting the router.
- *   5. Container stop/restart recovery via `startLoopbackProxy`: pausing the
- *      loopback proxy yields fast `ECONNREFUSED` / Docker remediation; resuming
- *      it recovers on the next query without restarting the process.
- *   6. `spannercg drop-repo --yes` + same-name re-`index`.
+ * CLEAN-ROOM FULL JOURNEY against the local Worker, from an empty machine:
+ * setup → census → index → status / attach / explore → sync → Worker down and
+ * back → drop-repo → re-index. The machine config is the only source of
+ * coordinates, and the CLI may only talk to loopback.
  */
 
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFile, execFileSync } from 'child_process';
 import { promisify } from 'util';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
-import { globalConfigPath, readGlobalConfig, writeConnectionProfile } from '../src/setup/global-config';
-import { runOmniSetup } from '../src/setup/omni';
+import { globalConfigPath, readGlobalConfig, writeGlobalConfig } from '../src/setup/global-config';
+import { bootstrapRegistry, runEngineerSetup } from '../src/setup/engineer';
 import { __clearAttachCachesForTests, resolveRegistryCoords } from '../src/db/attach-resolver';
 import { writeRepoId, defaultSpannerDatabaseId } from '../src/db/spanner-config';
 import { RepoRouter } from '../src/mcp/repo-router';
 import { ToolHandler } from '../src/mcp/tools';
 import { SpannerStore } from '../src/db/spanner-store';
 import { RegistryStore } from '../src/registry/registry-store';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
+import { READ_TOKEN, WORKER_URL, WRITE_TOKEN, workerGraphConfig, workerRegistryCoords } from './helpers/worker-test-env';
 import { startLoopbackProxy, type LoopbackProxy } from './helpers/tcp-proxy';
 
 const execFileAsync = promisify(execFile);
@@ -55,28 +43,19 @@ const uniq = `${process.pid % 100000}${Math.floor(Math.random() * 1000)}`;
 const REG_DB = `cg-cujreg-${uniq}`;
 const REPO_ID = `acme/cuj-demo-${uniq}`;
 
-const ENV_KEYS = [
-  'SPANNERCG_SPANNER_BACKEND',
-  'SPANNERCG_REGISTRY_INSTANCE',
-  'SPANNERCG_REGISTRY_PROJECT',
+const ENV_KEYS = ['SPANNERCG_URL', 'SPANNERCG_TOKEN', 
   'SPANNERCG_REGISTRY_DATABASE',
-  'SPANNERCG_REGISTRY_ENDPOINT',
-  'SPANNERCG_SPANNER_ENDPOINT',
-  'SPANNERCG_SPANNER_INSTANCE',
   'SPANNERCG_SPANNER_DATABASE',
-  'SPANNERCG_SPANNER_PROJECT',
   'SPANNERCG_STORE_SOURCE',
   'SPANNERCG_EGRESS_LOG',
   'XDG_CONFIG_HOME',
   'APPDATA',
-  'PATH',
 ];
 
-describeOmni('clean-room full journey (Omni): setup → census → index → sync → stop/restart → drop-repo → re-index', () => {
+describe('clean-room full journey (the local Worker): setup → census → index → sync → stop/restart → drop-repo → re-index', () => {
   let writerDir: string;
   let readerDir: string;
   let configHome: string;
-  let fakeBinDir: string;
   let egressLogFile: string;
   let proxy: LoopbackProxy;
   let router: RepoRouter | null = null;
@@ -85,7 +64,6 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
   let defaultTtlToolHandler: ToolHandler | null = null;
   const saved: Record<string, string | undefined> = {};
   const graphs: CodeGraph[] = [];
-  const capturedStderr: string[] = [];
 
   function childEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     const existingNodeOpts = process.env.NODE_OPTIONS ?? '';
@@ -98,11 +76,9 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
       XDG_CONFIG_HOME: configHome,
       APPDATA: configHome,
       SPANNERCG_EGRESS_LOG: egressLogFile,
-      PATH: `${fakeBinDir}${path.delimiter}${process.env.PATH ?? ''}`,
       SPANNERCG_NO_WATCH: '1',
       SPANNERCG_NO_DAEMON: '1',
       SPANNERCG_TELEMETRY: '0',
-      GOOGLE_APPLICATION_CREDENTIALS: '/nonexistent/spannercg-omni-no-adc.json',
       NODE_OPTIONS: nodeOptions,
       ...extra,
     };
@@ -121,34 +97,22 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
     });
     p.child.stdin?.end();
     const { stdout, stderr } = await p;
-    if (stderr) capturedStderr.push(stderr);
     return stdout + stderr;
   }
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
     for (const k of ENV_KEYS) {
       saved[k] = process.env[k];
-      if (k !== 'PATH') delete process.env[k];
+      delete process.env[k];
     }
-    proxy = await startLoopbackProxy(OMNI_ENDPOINT);
+    proxy = await startLoopbackProxy(WORKER_URL);
     configHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cuj-xdg-'));
-    fakeBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cuj-bin-'));
     egressLogFile = path.join(configHome, 'egress-violations.jsonl');
     fs.writeFileSync(egressLogFile, '', 'utf-8');
-
-    // Fake `gcloud` stub on PATH that records a violation and exits 99 if invoked during Omni CUJ:
-    const fakeGcloud = path.join(fakeBinDir, 'gcloud');
-    fs.writeFileSync(
-      fakeGcloud,
-      `#!/bin/sh\necho '{"kind":"gcloud.spawn","target":"'"$*"'"}' >> "${egressLogFile}"\nexit 99\n`,
-      { mode: 0o755 }
-    );
 
     process.env.XDG_CONFIG_HOME = configHome;
     process.env.APPDATA = configHome;
     process.env.SPANNERCG_EGRESS_LOG = egressLogFile;
-    process.env.PATH = `${fakeBinDir}${path.delimiter}${saved.PATH ?? ''}`;
     __clearAttachCachesForTests();
     writerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cuj-writer-'));
     readerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cuj-reader-'));
@@ -167,67 +131,57 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
     if (proxy) {
       await proxy.close().catch(() => {});
     }
-    // Drop temporary registry and graph databases from local Omni (R2-9):
-    const regCleanup = RegistryStore.open(omniRegistryCoords(REG_DB));
+    // Drop temporary registry and graph databases from the local Worker (R2-9):
+    const regCleanup = RegistryStore.open(workerRegistryCoords(REG_DB));
     await regCleanup.dropDatabase().catch(() => undefined);
     await regCleanup.close().catch(() => undefined);
-    const graphCleanup = SpannerStore.open(omniGraphConfig(defaultSpannerDatabaseId(REPO_ID)));
+    const graphCleanup = SpannerStore.open(workerGraphConfig(defaultSpannerDatabaseId(REPO_ID)));
     await graphCleanup.dropDatabase().catch(() => undefined);
     await graphCleanup.close().catch(() => undefined);
 
-    // Verify zero egress violations and zero ADC / metadata / metrics errors in stderr (B3):
+    // The CLI only talked to loopback:
     const violations = fs.existsSync(egressLogFile)
       ? fs.readFileSync(egressLogFile, 'utf-8').trim()
       : '';
-    const allStderr = capturedStderr.join('\n');
     for (const k of ENV_KEYS) {
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    for (const d of [writerDir, readerDir, configHome, fakeBinDir]) {
+    for (const d of [writerDir, readerDir, configHome]) {
       if (d) fs.rmSync(d, { recursive: true, force: true });
     }
     expect(violations).toBe('');
-    expect(allStderr).not.toMatch(/Could not load the default credentials|metadata\.google\.internal|MetricsTracer/i);
   });
 
-  it('1/6 — spannercg setup --backend omni fails cleanly on unreachable port, then bootstraps a brand-new catalog DB and is idempotent on re-run', async () => {
-    // 1a. Real CLI against a closed loopback port fails non-zero, prints --network host docker run, and leaves no config.json (m11):
-    let unreachOut = '';
-    let unreachCode = 0;
-    try {
-      await runCli(['setup', '--backend', 'omni', '--endpoint', '127.0.0.1:49199', '--registry-db', REG_DB], {
-        timeout: 30_000,
+  it('1/6 — `spannercg setup` fails cleanly on an unreachable Worker or a read token, then creates the registry and is idempotent', async () => {
+    const setup = (url: string, token: string) =>
+      runCli(['setup', '--url', url, '--registry-db', REG_DB], {
+        timeout: 60_000,
+        env: { ...childEnv(), SPANNERCG_TOKEN: token },
       });
-    } catch (err) {
-      unreachCode = (err as { code?: number }).code ?? 1;
-      unreachOut =
-        ((err as { stdout?: string }).stdout ?? '') + ((err as { stderr?: string }).stderr ?? '');
-    }
-    expect(unreachCode).not.toBe(0);
-    expect(unreachOut).toContain('docker run -d --name spannercg-omni --network host');
+    const failure = async (run: Promise<string>): Promise<string> => {
+      const err = await run.then(() => null, (e) => e as { stdout: string; stderr: string });
+      expect(err).not.toBeNull();
+      return err!.stdout + err!.stderr;
+    };
+
+    expect(await failure(setup('http://127.0.0.1:49199', WRITE_TOKEN))).toContain('Could not reach 127.0.0.1:49199');
+    expect(await failure(setup(proxy.url, 'wrong'))).toContain('rejected the token');
+    expect(await failure(setup(proxy.url, READ_TOKEN))).toMatch(/no registry database|for reading only/);
     expect(fs.existsSync(globalConfigPath())).toBe(false);
 
-    // 1b. Run real CLI `spannercg setup --backend omni` with egress guard + poisoned ADC:
-    const out = await runCli(
-      ['setup', '--backend', 'omni', '--endpoint', proxy.endpoint, '--registry-db', REG_DB],
-      { timeout: 90_000 }
-    );
-    expect(out).toContain('omni @ ' + proxy.endpoint);
-    expect(out).toContain('-v spannercg-omni:/spanner');
-
-    const onDisk = JSON.parse(fs.readFileSync(globalConfigPath(), 'utf-8')) as Record<string, unknown>;
+    const out = await setup(proxy.url, WRITE_TOKEN);
+    expect(out).toContain('Connected');
+    expect(out).not.toContain(WRITE_TOKEN);
     expect(globalConfigPath().startsWith(configHome)).toBe(true);
-    expect(onDisk).toEqual({
-      backend: 'omni',
-      endpoint: proxy.endpoint,
-      registryDatabase: REG_DB,
-    });
-    expect(JSON.stringify(onDisk)).not.toMatch(/token|password|credential/i);
+    expect(readGlobalConfig()).toEqual({ url: proxy.url, token: WRITE_TOKEN, registryDatabase: REG_DB });
+    if (process.platform !== 'win32') expect(fs.statSync(globalConfigPath()).mode & 0o777).toBe(0o600);
 
-    // Re-running runOmniSetup against the already-created catalog DB is idempotent:
-    const notes: string[] = [];
-    const second = await runOmniSetup({
+    // With the registry in place, a read token is still refused by setup.
+    expect(await failure(setup(proxy.url, READ_TOKEN))).toContain('for reading only');
+
+    const second = await runEngineerSetup({
+      mode: 'setup',
       prompt: {
         intro() {},
         outro() {},
@@ -235,26 +189,21 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
         error(m) {
           throw new Error(`unexpected error: ${m}`);
         },
-        note(b) {
-          notes.push(b);
-        },
-        text: async () => proxy.endpoint,
+        text: async () => proxy.url,
+        password: async () => WRITE_TOKEN,
         confirm: async () => false,
         task: async (_s, w) => w(),
       },
       readConfig: () => readGlobalConfig(),
-      writeProfile: (p, o) => writeConnectionProfile(p, o),
-      endpoint: proxy.endpoint,
-      registryDatabase: REG_DB,
+      writeConfig: (c) => writeGlobalConfig(c),
+      probe: (coords) => bootstrapRegistry(coords),
       nonInteractive: true,
     });
     expect(second.status).toBe('complete');
-    expect(second.repoCount).toBe(0);
-    expect(notes.some((n) => n.includes('-v spannercg-omni:/spanner'))).toBe(true);
     __clearAttachCachesForTests();
   }, 120_000);
 
-  it('2/6 — census + index publish over local Omni using ONLY the machine config (zero env pins, zero Cloud egress)', async () => {
+  it('2/6 — census + index publish over the local Worker using ONLY the machine config (zero env pins, zero Cloud egress)', async () => {
     fs.mkdirSync(path.join(writerDir, 'src', '__fixtures__'), { recursive: true });
     fs.writeFileSync(
       path.join(writerDir, 'src', 'billing.ts'),
@@ -291,9 +240,9 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
     await runCli(['index', writerDir, '--store-source'], { timeout: 180_000 });
   }, 180_000);
 
-  it('3/6 — status, attached reader, and RepoRouter explore serve the indexed graph and format "omni @ <endpoint>"', async () => {
+  it('3/6 — status, attached reader, and RepoRouter explore serve the indexed graph and format "<host>"', async () => {
     const statusText = await runCli(['status'], { cwd: writerDir, timeout: 60_000 });
-    expect(statusText).toContain(`Instance:  omni @ ${proxy.endpoint}`);
+    expect(statusText).toContain(`Instance:  ${new URL(proxy.url).host}`);
     expect(statusText).not.toContain('Instance:  default');
     expect(statusText).toContain(REPO_ID);
 
@@ -304,11 +253,10 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
       encoding: 'utf-8',
     });
     const statusJson = JSON.parse(statusJsonRaw.trim().split('\n').pop()!) as {
-      instance: { backend: string; endpoint: string; project: string | null };
+      instance: { label: string };
     };
-    expect(statusJson.instance.backend).toBe('omni');
-    expect(statusJson.instance.endpoint).toBe(proxy.endpoint);
-    expect(statusJson.instance.project).toBeNull();
+    expect(statusJson.instance.label).toBe(new URL(proxy.url).host);
+    expect(statusJsonRaw).not.toContain(WRITE_TOKEN);
 
     // Attached reader with ONLY { repoId }:
     fs.writeFileSync(path.join(readerDir, 'spannercg.json'), JSON.stringify({ repoId: REPO_ID }));
@@ -325,7 +273,7 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
     const coords = resolveRegistryCoords();
     expect(coords).not.toBeNull();
     router = new RepoRouter(coords!, { resolveFreshnessTtlMs: 0 });
-    expect(router.instanceLabel).toBe(`omni @ ${proxy.endpoint}`);
+    expect(router.instanceLabel).toBe(`${new URL(proxy.url).host}`);
     toolHandler = new ToolHandler(null);
     toolHandler.setRepoRouter(router);
 
@@ -367,7 +315,7 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
     expect(exploreAfterSync.content[0]?.text).toContain('refundCard');
   }, 120_000);
 
-  it('5/6 — pausing the loopback proxy fails fast (< 6s) on both in-process ToolHandler (registry + warm graph paths) and CLI with ECONNREFUSED/Docker guidance, and resuming recovers on the next query', async () => {
+  it('5/6 — pausing the loopback proxy fails fast (< 6s) on both in-process ToolHandler (registry + warm graph paths) and CLI, and resuming recovers on the next query', async () => {
     // Warm the default-5s-TTL router right before pausing so its listCache + handle
     // are warm inside the 5_000ms freshness window when the proxy stops (R2-3):
     const warmDefault = await defaultTtlToolHandler!.execute('spannercg_explore', {
@@ -388,10 +336,9 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
       const elapsedExploreMs = Date.now() - t0Explore;
       expect(elapsedExploreMs).toBeLessThan(6_000);
       const outageText = exploreOutage.content[0]?.text ?? '';
-      expect(outageText).toContain(`omni @ ${proxy.endpoint}`);
-      expect(outageText).toMatch(/docker ps|Docker container/i);
+      expect(outageText).toContain(`${new URL(proxy.url).host}`);
 
-      // 5a-ii. Warm default-5s-TTL ToolHandler/RepoRouter (skips listRepos, hits SpannerStore.q / withOmniHealthWatch -> HybridSource) fails fast (< 6s) (R2-3):
+      // 5a-ii. Warm default-5s-TTL ToolHandler/RepoRouter (skips listRepos, hits SpannerStore.q -> HybridSource) fails fast (< 6s) (R2-3):
       const t0WarmExplore = Date.now();
       const warmExploreOutage = await defaultTtlToolHandler!.execute('spannercg_explore', {
         query: 'refundCard',
@@ -400,10 +347,9 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
       const elapsedWarmExploreMs = Date.now() - t0WarmExplore;
       expect(elapsedWarmExploreMs).toBeLessThan(6_000);
       const warmOutageText = warmExploreOutage.content[0]?.text ?? '';
-      expect(warmOutageText).toContain(`omni @ ${proxy.endpoint}`);
-      expect(warmOutageText).toMatch(/docker ps|Docker container/i);
+      expect(warmOutageText).toContain(`${new URL(proxy.url).host}`);
 
-      // 5b. CLI `status` fails fast (< 6s) with ECONNREFUSED/UNAVAILABLE and Omni endpoint (B4):
+      // 5b. CLI `status` fails fast (< 6s) with ECONNREFUSED/UNAVAILABLE and the local Worker endpoint (B4):
       const t0Status = Date.now();
       let statusErr = '';
       try {
@@ -415,8 +361,7 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
       }
       const elapsedStatusMs = Date.now() - t0Status;
       expect(elapsedStatusMs).toBeLessThan(6_000);
-      expect(statusErr).toMatch(/ECONNREFUSED|UNAVAILABLE/i);
-      expect(statusErr).toContain(`omni @ ${proxy.endpoint}`);
+      expect(statusErr).toContain(`${new URL(proxy.url).host}`);
     } finally {
       await proxy.resume();
     }
@@ -437,21 +382,20 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
     expect(recoveredDefaultTtl.content[0]?.text).toContain('refundCard');
   }, 90_000);
 
-  it('6/6 — spannercg drop-repo --yes drops the graph DB (with Omni zombie-burn) and allows same-name re-index with zero ghost symbols', async () => {
+  it('6/6 — spannercg drop-repo --yes drops the graph DB and allows same-name re-index with zero ghost symbols', async () => {
     router?.closeAll();
     router = null;
     defaultTtlRouter?.closeAll();
     defaultTtlRouter = null;
 
     const dropOut = await runCli(['drop-repo', REPO_ID, writerDir, '--yes'], { timeout: 120_000 });
-    expect(dropOut).toContain(`omni @ ${proxy.endpoint}`);
-    expect(dropOut).toContain('empty database shell kept for re-index on Omni');
+    expect(dropOut).toContain(`${new URL(proxy.url).host}`);
 
     // Catalog now has 0 repos:
     const { RegistryStore } = await import('../src/registry/registry-store');
     const reg = RegistryStore.open({
-      ...omniRegistryCoords(REG_DB),
-      endpoint: proxy.endpoint,
+      ...workerRegistryCoords(REG_DB),
+      url: proxy.url,
     });
     try {
       const rows = await reg.listRepos();
@@ -476,8 +420,8 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
     await runCli(['index', writerDir, '--store-source'], { timeout: 180_000 });
 
     const regAfter = RegistryStore.open({
-      ...omniRegistryCoords(REG_DB),
-      endpoint: proxy.endpoint,
+      ...workerRegistryCoords(REG_DB),
+      url: proxy.url,
     });
     try {
       const rows = await regAfter.listRepos();

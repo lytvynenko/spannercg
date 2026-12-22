@@ -10,7 +10,7 @@
  * Weeks-drift chain over BOTH stores (maintainer requirement): the
  * multi-snapshot chains elsewhere (#26 Spring, #28 TS/django) validate the
  * LOCAL graph only. This chain drives five "weekly" snapshots of a git
- * fixture through sync --scip + fused pushes against local Omni and, per
+ * fixture through sync --scip + fused pushes against the local Worker and, per
  * hop, verifies the graph db AND the registry stay aligned with local
  * truth: counts, sampled rows across all six data-plane tables, head_sha,
  * job DONE. The closing oracle indexes the FINAL tree from scratch into
@@ -22,22 +22,20 @@
  * against a STALE artifact (the realistic CI regime) before the next
  * regeneration.
  *
- * Runs only when SPANNERCG_OMNI_ENDPOINT is set (e.g. localhost:15000).
  */
 
-import { it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
-import { loadSpannerModule, loadSpannerClient } from '../src/db/spanner-store';
 import { RegistryStore } from '../src/registry/registry-store';
 import { sampledRowOracle } from './helpers/row-sample-oracle';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
 import type { QueryBuilder } from '../src/db/queries';
-import { OMNI_ENDPOINT, describeOmni, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerDatabase, workerRegistryCoords } from './helpers/worker-test-env';
 
 // ---- minimal proto3 scip writer (mirrors scip-sync.test.ts) ---------------
 function varint(n: number): number[] {
@@ -76,9 +74,8 @@ function writeCorpus(dir: string, files: Record<string, { fn: string; line: numb
   return p;
 }
 
-describeOmni('weeks-drift chain: graph + registry stay aligned (local Omni)', () => {
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+describe('weeks-drift chain: graph + registry stay aligned (the local Worker)', () => {
+  beforeAll(async () => {
     await initGrammars();
     await loadAllGrammars();
   });
@@ -109,9 +106,9 @@ describeOmni('weeks-drift chain: graph + registry stay aligned (local Omni)', ()
     // against regDb. The closing oracle re-points the two database values at
     // the reference stores (and clears the resolver caches at every flip).
     const pins: Record<string, string> = {
-      SPANNERCG_SPANNER_BACKEND: 'omni',
+      SPANNERCG_URL: WORKER_URL,
       SPANNERCG_SPANNER_DATABASE: graphDb,
-      SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+      SPANNERCG_TOKEN: WRITE_TOKEN,
       SPANNERCG_REGISTRY_DATABASE: regDb,
       SPANNERCG_REGISTRY_REPO_ID: REPO,
     };
@@ -124,13 +121,11 @@ describeOmni('weeks-drift chain: graph + registry stay aligned (local Omni)', ()
     });
 
     const cg = await CodeGraph.init(dir, { index: false });
-    const mod = await loadSpannerModule();
-    const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
     const cleanupDbs = async () => {
-      const reg = RegistryStore.open(omniRegistryCoords(regDb));
+      const reg = RegistryStore.open(workerRegistryCoords(regDb));
       await reg.dropDatabase().catch(() => undefined);
       await reg.close().catch(() => undefined);
-      await client.instance('default').database(graphDb).delete().catch(() => undefined);
+      await workerDatabase(graphDb).delete().catch(() => undefined);
     };
 
     try {
@@ -216,10 +211,10 @@ describeOmni('weeks-drift chain: graph + registry stay aligned (local Omni)', ()
         expect(chainedGraph).toEqual(freshGraph);
       } finally {
         cgRef.destroy();
-        const refReg = RegistryStore.open(omniRegistryCoords(refRegDb));
+        const refReg = RegistryStore.open(workerRegistryCoords(refRegDb));
         await refReg.dropDatabase().catch(() => undefined);
         await refReg.close().catch(() => undefined);
-        await client.instance('default').database(refGraphDb).delete().catch(() => undefined);
+        await workerDatabase(refGraphDb).delete().catch(() => undefined);
         fs.rmSync(refDir, { recursive: true, force: true });
       }
     } finally {
@@ -230,7 +225,6 @@ describeOmni('weeks-drift chain: graph + registry stay aligned (local Omni)', ()
       __clearAttachCachesForTests();
       cg.destroy();
       await cleanupDbs();
-      client.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
 
@@ -242,25 +236,25 @@ describeOmni('weeks-drift chain: graph + registry stay aligned (local Omni)', ()
     }
 
     async function assertAligned(label: string): Promise<void> {
-      const gdb = client.instance('default').database(graphDb);
-      const rdb = client.instance('default').database(regDb);
+      const gdb = workerDatabase(graphDb);
+      const rdb = workerDatabase(regDb);
       const q = (db: typeof gdb) => async (sql: string, params?: Record<string, unknown>) =>
-        (await db.run({ sql, params, json: true }))[0] as never;
+        (await db.run({ sql, params }))[0] as never;
 
       // Counts across both stores vs local truth.
       const queries = (cg as unknown as { queries: QueryBuilder }).queries;
       const raw = (queries as unknown as { db: { prepare(sql: string): { get(): unknown } } }).db;
       const lc = raw.prepare('SELECT (SELECT COUNT(*) FROM nodes) n,(SELECT COUNT(*) FROM edges) e,(SELECT COUNT(*) FROM files) f,(SELECT COUNT(*) FROM scip_defs) d,(SELECT COUNT(*) FROM scip_ext_refs) x').get() as Record<string, number>;
-      const [gc] = (await gdb.run({ sql: 'SELECT (SELECT COUNT(*) FROM nodes) n,(SELECT COUNT(*) FROM edges) e,(SELECT COUNT(*) FROM files) f', json: true }))[0] as Array<Record<string, unknown>>;
+      const [gc] = (await gdb.run({ sql: 'SELECT (SELECT COUNT(*) FROM nodes) n,(SELECT COUNT(*) FROM edges) e,(SELECT COUNT(*) FROM files) f' }))[0] as Array<Record<string, unknown>>;
       for (const k of ['n', 'e', 'f'] as const) {
         expect(Number((gc as Record<string, unknown>)[k]), `${label}: graph ${k}`).toBe(Number(lc[k]));
       }
-      const [rc] = (await rdb.run({ sql: `SELECT (SELECT COUNT(*) FROM registry_files WHERE repo_id='${REPO}') f,(SELECT COUNT(*) FROM symbol_defs WHERE repo_id='${REPO}') d,(SELECT COUNT(*) FROM symbol_refs WHERE repo_id='${REPO}') x`, json: true }))[0] as Array<Record<string, unknown>>;
+      const [rc] = (await rdb.run({ sql: `SELECT (SELECT COUNT(*) FROM registry_files WHERE repo_id='${REPO}') f,(SELECT COUNT(*) FROM symbol_defs WHERE repo_id='${REPO}') d,(SELECT COUNT(*) FROM symbol_refs WHERE repo_id='${REPO}') x` }))[0] as Array<Record<string, unknown>>;
       expect(Number((rc as Record<string, unknown>).f), `${label}: receipts`).toBe(Number(lc.f));
 
       // head_sha tracks git HEAD; no live job.
       const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir }).toString().trim();
-      const [repoRow] = (await rdb.run({ sql: `SELECT head_sha, active_job_id FROM repos WHERE repo_id='${REPO}'`, json: true }))[0] as Array<{ head_sha: string; active_job_id: string | null }>;
+      const [repoRow] = (await rdb.run({ sql: `SELECT head_sha, active_job_id FROM repos WHERE repo_id='${REPO}'` }))[0] as Array<{ head_sha: string; active_job_id: string | null }>;
       expect(repoRow.head_sha, `${label}: head_sha`).toBe(head);
       expect(repoRow.active_job_id, `${label}: no live job`).toBeNull();
 
@@ -276,16 +270,16 @@ describeOmni('weeks-drift chain: graph + registry stay aligned (local Omni)', ()
     }
 
     async function registryContents(db: string) {
-      const rdb = client.instance('default').database(db);
-      const [receipts] = await rdb.run({ sql: `SELECT file_path, fingerprint FROM registry_files WHERE repo_id='${REPO}' ORDER BY file_path`, json: true });
-      const [defs] = await rdb.run({ sql: `SELECT file_path, symbol_full, node_id, kind FROM symbol_defs WHERE repo_id='${REPO}' ORDER BY file_path, symbol_full`, json: true });
-      const [refs] = await rdb.run({ sql: `SELECT file_path, symbol_norm, edge_kind, occ_count FROM symbol_refs WHERE repo_id='${REPO}' ORDER BY file_path, symbol_norm, edge_kind`, json: true });
+      const rdb = workerDatabase(db);
+      const [receipts] = await rdb.run({ sql: `SELECT file_path, fingerprint FROM registry_files WHERE repo_id='${REPO}' ORDER BY file_path` });
+      const [defs] = await rdb.run({ sql: `SELECT file_path, symbol_full, node_id, kind FROM symbol_defs WHERE repo_id='${REPO}' ORDER BY file_path, symbol_full` });
+      const [refs] = await rdb.run({ sql: `SELECT file_path, symbol_norm, edge_kind, occ_count FROM symbol_refs WHERE repo_id='${REPO}' ORDER BY file_path, symbol_norm, edge_kind` });
       return { receipts, defs, refs };
     }
 
     async function graphCounts(db: string) {
-      const gdb = client.instance('default').database(db);
-      const [rows] = await gdb.run({ sql: 'SELECT (SELECT COUNT(*) FROM nodes) n,(SELECT COUNT(*) FROM edges) e,(SELECT COUNT(*) FROM files) f', json: true });
+      const gdb = workerDatabase(db);
+      const [rows] = await gdb.run({ sql: 'SELECT (SELECT COUNT(*) FROM nodes) n,(SELECT COUNT(*) FROM edges) e,(SELECT COUNT(*) FROM files) f' });
       return rows[0];
     }
   }, 420_000);

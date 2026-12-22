@@ -7,7 +7,7 @@
  */
 
 /**
- * Registry phase 2 E2E against local Omni: the data plane with NO ledger —
+ * Registry phase 2 E2E against the local Worker: the data plane with NO ledger —
  * the invariant-1 suite (correctness must hold with zero coordination).
  * Covers: cross-repo def/ref lookups across two repos in one registry;
  * receipt-driven convergence (re-push no-ops); symbol deletion removes its
@@ -15,7 +15,7 @@
  * receipts bounding the remainder (F4 shape); at-least-once group replay is
  * idempotent; an artifact-less repo still converges (receipts, no symbols).
  */
-import { it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -25,10 +25,9 @@ import { RegistryStore } from '../src/registry/registry-store';
 import { pushRegistry } from '../src/registry/registry-push';
 import { parseScipSymbol, symbolHash } from '../src/registry/symbol-parser';
 import type { QueryBuilder } from '../src/db/queries';
-import { describeOmni, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
+import { workerRegistryCoords } from './helpers/worker-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
   await initGrammars();
   await loadAllGrammars();
 });
@@ -78,12 +77,12 @@ function writeRepoB(dir: string): string {
   return p;
 }
 
-describeOmni('registry data plane against local Omni (invariant-1 suite)', () => {
+describe('registry data plane against the local Worker (invariant-1 suite)', () => {
   it('cross-repo lookups, convergence, dangling-def removal, F4 heal, replay, no-scip repo', async () => {
     const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-reg-a-'));
     const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-reg-b-'));
     const dirC = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-reg-c-'));
-    const cfg = omniRegistryCoords(`cg-it-reg-${process.pid % 10000}`);
+    const cfg = workerRegistryCoords(`cg-it-reg-${process.pid % 10000}`);
     const scipA = writeRepoA(dirA, true);
     const scipB = writeRepoB(dirB);
     fs.writeFileSync(path.join(dirC, 'c.ts'), "export function lonely(): number {\n  return 1;\n}\n");

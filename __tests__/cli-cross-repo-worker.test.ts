@@ -7,9 +7,8 @@
  */
 
 /**
- * Cross-repo `--repo` over a REAL Spanner endpoint (Omni), driven through the
+ * Cross-repo `--repo` over a REAL Spanner endpoint (the local Worker), driven through the
  * built CLI — the end-to-end proof for the read commands that gained `--repo`.
- * Gate: SPANNERCG_OMNI_ENDPOINT=host:port (skipped otherwise).
  *
  * Two repos on one instance. From service-a's checkout — and from a BARE
  * directory with no checkout at all (registry coords in env) — every read
@@ -17,17 +16,17 @@
  * including its STORED source bodies (library-b is never checked out here). The
  * local (no-`--repo`) path must keep answering about service-a.
  *
- * The ToolHandler-level routing is covered by cross-repo-mcp-omni.test.ts; this
+ * The ToolHandler-level routing is covered by cross-repo-mcp-worker.test.ts; this
  * file pins that the CLI surface threads `--repo` through to the same machinery.
  */
 
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { SpannerStore } from '../src/db/spanner-store';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig } from './helpers/worker-test-env';
 
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
 
@@ -54,8 +53,8 @@ const CLI_ENV: NodeJS.ProcessEnv = {
 for (const k of Object.keys(CLI_ENV)) {
   if (k.startsWith('SPANNERCG_REGISTRY_') || k.startsWith('SPANNERCG_SPANNER_')) delete CLI_ENV[k];
 }
-CLI_ENV.SPANNERCG_SPANNER_BACKEND = 'omni';
-CLI_ENV.SPANNERCG_SPANNER_ENDPOINT = OMNI_ENDPOINT;
+CLI_ENV.SPANNERCG_URL = WORKER_URL;
+CLI_ENV.SPANNERCG_TOKEN = WRITE_TOKEN;
 CLI_ENV.SPANNERCG_REGISTRY_DATABASE = REG_DB;
 
 function makeRepo(gdb: string, repoId: string, files: Record<string, string>): string {
@@ -71,9 +70,9 @@ function makeRepo(gdb: string, repoId: string, files: Record<string, string>): s
     cwd: dir,
     env: {
       ...CLI_ENV,
-      SPANNERCG_SPANNER_BACKEND: 'omni',
+      SPANNERCG_URL: WORKER_URL,
       SPANNERCG_SPANNER_DATABASE: gdb,
-      SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+      SPANNERCG_TOKEN: WRITE_TOKEN,
       SPANNERCG_REGISTRY_REPO_ID: repoId,
     },
     stdio: 'pipe',
@@ -94,9 +93,8 @@ function cli(cwd: string, args: string[], extraEnv?: NodeJS.ProcessEnv): string 
   }
 }
 
-describeOmni('cross-repo --repo over Omni (CLI)', () => {
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+describe('cross-repo --repo over the local Worker (CLI)', () => {
+  beforeAll(async () => {
     const dirB = makeRepo(B.gdb, B.repoId, {
       'builder.ts':
         `export function buildRequest(url: string): string {\n  return retryHook(url);\n}\n` +
@@ -129,7 +127,7 @@ describeOmni('cross-repo --repo over Omni (CLI)', () => {
   afterAll(async () => {
     if (!dirA) return;
     for (const gdb of [A.gdb, B.gdb, REG_DB]) {
-      const st = SpannerStore.open(omniGraphConfig(gdb));
+      const st = SpannerStore.open(workerGraphConfig(gdb));
       await st.dropDatabase().catch(() => undefined);
       await st.close().catch(() => undefined);
     }
@@ -177,10 +175,9 @@ describeOmni('cross-repo --repo over Omni (CLI)', () => {
   }, 60_000);
 
   it('--repo works with NO local checkout — registry coords from env only', () => {
-    const [host, port] = OMNI_ENDPOINT.split(':');
     const out = cli(bareDir, ['query', 'buildRequest', '--repo', 'library-b'], {
-      SPANNERCG_SPANNER_BACKEND: 'omni',
-      SPANNERCG_SPANNER_ENDPOINT: `${host}:${port ?? 15000}`,
+      SPANNERCG_URL: WORKER_URL,
+      SPANNERCG_TOKEN: WRITE_TOKEN,
       SPANNERCG_REGISTRY_DATABASE: REG_DB,
     });
     expect(out).toContain('buildRequest');

@@ -19,8 +19,6 @@ import {
   globalConfigPath,
   readGlobalConfig,
   writeGlobalConfig,
-  writeConnectionProfile,
-  resolveGlobalDefault,
 } from '../src/setup/global-config';
 
 const cleanups: Array<() => void> = [];
@@ -43,13 +41,13 @@ describe('global config', () => {
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const env = { XDG_CONFIG_HOME: dir } as NodeJS.ProcessEnv;
 
-    const p = writeGlobalConfig({ project: 'p1', instance: 'i1' }, env);
+    const p = writeGlobalConfig({ url: 'https://a.example', token: 't1' }, env);
     expect(p).toBe(globalConfigPath(env));
-    expect(readGlobalConfig(env)).toEqual({ project: 'p1', instance: 'i1' });
+    expect(readGlobalConfig(env)).toEqual({ url: 'https://a.example', token: 't1' });
 
-    // A second write merges (keeps project, updates instance, adds registry).
-    writeGlobalConfig({ instance: 'i2', registryDatabase: 'reg' }, env);
-    expect(readGlobalConfig(env)).toEqual({ project: 'p1', instance: 'i2', registryDatabase: 'reg' });
+    // A second write merges (keeps the URL, updates the token, adds the registry).
+    writeGlobalConfig({ token: 't2', registryDatabase: 'reg' }, env);
+    expect(readGlobalConfig(env)).toEqual({ url: 'https://a.example', token: 't2', registryDatabase: 'reg' });
   });
 
   it('missing/corrupt file reads as empty, never throws', () => {
@@ -62,76 +60,14 @@ describe('global config', () => {
     expect(readGlobalConfig(env)).toEqual({}); // corrupt
   });
 
-  it('env overrides the file (team-wide default beats the local cache)', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-gcfg-'));
-    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const base = { XDG_CONFIG_HOME: dir } as NodeJS.ProcessEnv;
-    writeGlobalConfig({ project: 'file-proj', instance: 'file-inst' }, base);
-
-    const withEnv = {
-      XDG_CONFIG_HOME: dir,
-      SPANNERCG_SPANNER_PROJECT: 'env-proj',
-      SPANNERCG_SPANNER_INSTANCE: 'env-inst',
-      SPANNERCG_REGISTRY_DATABASE: 'env-reg',
-    } as NodeJS.ProcessEnv;
-    expect(resolveGlobalDefault(withEnv)).toEqual({
-      backend: 'cloud',
-      project: 'env-proj',
-      instance: 'env-inst',
-      registryDatabase: 'env-reg',
-      endpoint: undefined,
-    });
-    // Without env, the file wins.
-    expect(resolveGlobalDefault(base)).toEqual({
-      backend: undefined,
-      project: 'file-proj',
-      instance: 'file-inst',
-      registryDatabase: undefined,
-      endpoint: undefined,
-    });
-  });
-
-  it('writeConnectionProfile clears stale keys when switching cloud <-> omni while preserving registryDatabase', () => {
+  it.skipIf(process.platform === 'win32')('holds the token, so only its owner can read it, even over a looser old file', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-gcfg-'));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const env = { XDG_CONFIG_HOME: dir } as NodeJS.ProcessEnv;
-
-    writeConnectionProfile(
-      { backend: 'cloud', project: 'acme-prod', instance: 'cg-prod-1' },
-      { registryDatabase: 'custom-reg' },
-      env
-    );
-    expect(readGlobalConfig(env)).toEqual({
-      backend: 'cloud',
-      project: 'acme-prod',
-      instance: 'cg-prod-1',
-      registryDatabase: 'custom-reg',
-    });
-
-    // Switch to omni: project and instance must be cleared so config.json stays valid!
-    writeConnectionProfile(
-      { backend: 'omni', endpoint: 'localhost:15000' },
-      {},
-      env
-    );
-    expect(readGlobalConfig(env)).toEqual({
-      backend: 'omni',
-      endpoint: 'localhost:15000',
-      registryDatabase: 'custom-reg',
-    });
-
-    // Switch back to cloud: endpoint must be cleared!
-    writeConnectionProfile(
-      { backend: 'cloud', project: 'acme-dev', instance: 'cg-dev-1' },
-      { registryDatabase: 'dev-reg' },
-      env
-    );
-    expect(readGlobalConfig(env)).toEqual({
-      backend: 'cloud',
-      project: 'acme-dev',
-      instance: 'cg-dev-1',
-      registryDatabase: 'dev-reg',
-    });
+    fs.mkdirSync(globalConfigDir(env), { recursive: true });
+    fs.writeFileSync(globalConfigPath(env), '{}', { mode: 0o644 });
+    writeGlobalConfig({ url: 'https://a.example', token: 't1' }, env);
+    expect(fs.statSync(globalConfigPath(env)).mode & 0o777).toBe(0o600);
   });
 
   it('canary detects mutation/deletion of a watched config file, writes a .hermeticity-<ISO>.bak backup, and restores it byte-for-byte (R4-1c/e, R4-3)', async () => {
@@ -149,7 +85,7 @@ describe('global config', () => {
     );
 
     const watchedFile = path.join(dir, 'config.json');
-    const originalContent = '{\n  "project": "my-gcp-project",\n  "instance": "spanner-code-knowledge"\n}\n';
+    const originalContent = '{\n  "url": "https://a.example",\n  "token": "t"\n}\n';
     fs.writeFileSync(watchedFile, originalContent, { mode: 0o640 });
 
     const snap = takeConfigCanarySnapshot(watchedFile);
@@ -159,7 +95,7 @@ describe('global config', () => {
     expect(() => verifyAndRestoreConfigCanary(snap)).not.toThrow();
 
     // 2. Mutated file writes <config>.hermeticity-<ISO>.bak, includes both sha256s + backup path in error, and restores original content:
-    const mutatedContent = '{"backend":"omni","endpoint":"localhost:15000"}\n';
+    const mutatedContent = '{"url":"http://localhost:1","token":"t2"}\n';
     const ts1 = '2026-11-05T23-15-00.000Z';
     fs.writeFileSync(watchedFile, mutatedContent);
     const expectedBackup1 = `${watchedFile}.hermeticity-${ts1}.bak`;

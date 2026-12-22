@@ -23,7 +23,7 @@ import {
   runUpgrade,
   verifyResolvedVersion,
   buildWindowsUpgradeScript,
-  NPM_PACKAGE,
+  NPM_SPEC,
   type InstallMethod,
   type UpgradeDeps,
 } from '../src/upgrade';
@@ -355,7 +355,7 @@ describe('runUpgrade', () => {
     expect(calls.errors.join('\n')).toMatch(/exited with code/i);
   });
 
-  it('npm global: shells out to npm install -g @pkg@latest', async () => {
+  it('npm global: shells out to npm install -g github:<repo>#<tag>', async () => {
     const { deps, calls } = makeDeps({
       method: { kind: 'npm', scope: 'global' },
       currentVersion: '0.9.8',
@@ -363,7 +363,7 @@ describe('runUpgrade', () => {
     const code = await runUpgrade({}, deps);
     expect(code).toBe(0);
     expect(calls.runs[0].cmd).toBe('npm');
-    expect(calls.runs[0].args).toEqual(['install', '-g', `${NPM_PACKAGE}@latest`]);
+    expect(calls.runs[0].args).toEqual(['install', '-g', `${NPM_SPEC}#v0.9.9`]);
   });
 
   it('npm on win32 routes through cmd.exe (a direct npm.cmd spawn EINVALs on modern Node)', async () => {
@@ -375,17 +375,16 @@ describe('runUpgrade', () => {
     await runUpgrade({}, deps);
     expect(calls.runs[0].cmd).toBe('cmd.exe');
     expect(calls.runs[0].args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
-    expect(calls.runs[0].args[3]).toBe(`npm install -g ${NPM_PACKAGE}@latest`);
+    expect(calls.runs[0].args[3]).toBe(`npm install -g ${NPM_SPEC}#v0.9.9`);
   });
 
-  it('npm: a pinned version is passed through as @<version>', async () => {
+  it('npm: a pinned version is passed through as its tag', async () => {
     const { deps, calls } = makeDeps({
       method: { kind: 'npm', scope: 'global' },
       currentVersion: '0.9.9',
     });
     await runUpgrade({ version: '0.9.8' }, deps);
-    // npm spec carries no leading "v".
-    expect(calls.runs[0].args).toEqual(['install', '-g', `${NPM_PACKAGE}@0.9.8`]);
+    expect(calls.runs[0].args).toEqual(['install', '-g', `${NPM_SPEC}#v0.9.8`]);
   });
 
   it('npm: surfaces a non-zero exit as failure', async () => {

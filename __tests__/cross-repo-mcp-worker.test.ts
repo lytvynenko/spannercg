@@ -7,8 +7,7 @@
  */
 
 /**
- * Cross-repo MCP routing over a REAL Spanner endpoint (Omni) — E3 / task #54.
- * Gate: SPANNERCG_OMNI_ENDPOINT=host:port (skipped otherwise).
+ * Cross-repo MCP routing over a REAL Spanner endpoint (the local Worker) — E3 / task #54.
  *
  * Machine-config-only model: each repo commits ONLY `{ repoId }` — cloud
  * coordinates never live in the repo. The writer phase pins them per push via
@@ -24,7 +23,7 @@
  *  - self-heal an unknown `repo` with a success-shaped list (never isError).
  */
 
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -34,7 +33,7 @@ import { RepoRouter } from '../src/mcp/repo-router';
 import { ToolHandler } from '../src/mcp/tools';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
 import CodeGraph from '../src/index';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig, workerRegistryCoords } from './helpers/worker-test-env';
 
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
 
@@ -47,10 +46,8 @@ const B_BODY = "  return u + '?retry=1';";
 /** Env keys that carry cloud coordinates (or point at the machine config) —
  *  saved + stripped in beforeAll so every phase sees ONLY what this test
  *  provides, restored in afterAll. */
-const ENV_KEYS = [
-  'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_PROJECT', 'SPANNERCG_SPANNER_INSTANCE',
-  'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_ENDPOINT', 'SPANNERCG_REGISTRY_PROJECT',
-  'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_REGISTRY_ENDPOINT',
+const ENV_KEYS = ['SPANNERCG_URL', 'SPANNERCG_TOKEN', 
+  'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_REGISTRY_DATABASE',
   'SPANNERCG_REGISTRY_REPO_ID', 'XDG_CONFIG_HOME', 'APPDATA',
 ];
 
@@ -65,9 +62,9 @@ function writerEnv(gdb: string, repoId: string): NodeJS.ProcessEnv {
     ...process.env,
     SPANNERCG_NO_WATCHDOG: '1', SPANNERCG_WASM_RELAUNCHED: '1',
     SPANNERCG_STORE_SOURCE: '1',
-    SPANNERCG_SPANNER_BACKEND: 'omni',
+    SPANNERCG_URL: WORKER_URL,
     SPANNERCG_SPANNER_DATABASE: gdb,
-    SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+    SPANNERCG_TOKEN: WRITE_TOKEN,
     SPANNERCG_REGISTRY_DATABASE: REG_DB,
     SPANNERCG_REGISTRY_REPO_ID: repoId,
   } as NodeJS.ProcessEnv;
@@ -100,15 +97,14 @@ function makeRepo(gdb: string, repoId: string, files: Record<string, string>): s
   return dir;
 }
 
-describeOmni('cross-repo MCP routing over Omni', () => {
+describe('cross-repo MCP routing over the local Worker', () => {
   let handler: ToolHandler;
   let localCg: CodeGraph;
   let configHome: string;
   const saved: Record<string, string | undefined> = {};
   const dirs: string[] = [];
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
     for (const k of ENV_KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
     // Hermetic config home with NO config.json: machine coordinates resolve to
     // nothing, so the only cloud coordinates any phase sees are the writer
@@ -130,14 +126,14 @@ describeOmni('cross-repo MCP routing over Omni', () => {
     dirs.push(dirA, dirB);
     localCg = await CodeGraph.open(dirA); // local = service-a
     handler = new ToolHandler(localCg);
-    handler.setRepoRouter(new RepoRouter({ backend: 'omni', instance: 'default', gcpProjectId: 'default', database: REG_DB, endpoint: OMNI_ENDPOINT, repoId: '' }));
+    handler.setRepoRouter(new RepoRouter({ ...workerRegistryCoords(REG_DB), repoId: '' }));
   }, 180_000);
 
   afterAll(async () => {
     if (!localCg) return;
     try { localCg?.destroy(); } catch { /* ignore */ }
     for (const [gdb] of [[A.gdb], [B.gdb], [REG_DB]] as const) {
-      const st = SpannerStore.open(omniGraphConfig(gdb));
+      const st = SpannerStore.open(workerGraphConfig(gdb));
       await st.dropDatabase().catch(() => undefined);
       await st.close().catch(() => undefined);
     }

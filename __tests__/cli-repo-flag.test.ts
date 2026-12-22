@@ -22,7 +22,7 @@
  *
  * The true cross-repo routing (a `--repo` query answered from another repo's
  * graph, no checkout) is proven end-to-end over a real endpoint in
- * cli-cross-repo-omni.test.ts.
+ * cli-cross-repo-worker.test.ts.
  */
 
 import { describe, it, expect } from 'vitest';

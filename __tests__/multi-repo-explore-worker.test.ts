@@ -7,7 +7,7 @@
  */
 
 /**
- * Multi-repo explore over live Omni: THREE small codebases indexed to the
+ * Multi-repo explore over the local Worker: THREE small codebases indexed to the
  * shared instance, then `spannercg_explore` exercised exactly the way an
  * agent (MCP) and a human (CLI) use it:
  *
@@ -28,9 +28,8 @@
  * remote symbols, and a remote answer must not carry local ones — proving
  * the repo param really re-targets the graph, not just decorates output.
  *
- * Gated: runs only when SPANNERCG_OMNI_ENDPOINT is set (e.g. localhost:15000).
  */
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -41,7 +40,7 @@ import { RepoRouter } from '../src/mcp/repo-router';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
 import { SpannerStore } from '../src/db/spanner-store';
 import { RegistryStore } from '../src/registry/registry-store';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig, workerRegistryCoords } from './helpers/worker-test-env';
 
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
 
@@ -96,14 +95,11 @@ const LOCAL = REPOS[0];   // payments doubles as the LOCAL project
 const REMOTE = REPOS[1];  // inventory queried by repoId
 const REMOTE2 = REPOS[2]; // gateway queried by repoId
 
-const ENV_KEYS = [
-  'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_PROJECT',
-  'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_REGISTRY_ENDPOINT', 'SPANNERCG_REGISTRY_REPO_ID',
-  'SPANNERCG_SPANNER_ENDPOINT', 'SPANNERCG_SPANNER_INSTANCE', 'SPANNERCG_SPANNER_DATABASE',
-  'SPANNERCG_SPANNER_PROJECT', 'XDG_CONFIG_HOME', 'APPDATA',
+const ENV_KEYS = ['SPANNERCG_URL', 'SPANNERCG_TOKEN', 
+  'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_REGISTRY_REPO_ID', 'SPANNERCG_SPANNER_DATABASE', 'XDG_CONFIG_HOME', 'APPDATA',
 ];
 
-describeOmni('multi-repo explore (Omni): local + remote repo param, MCP then CLI', () => {
+describe('multi-repo explore (the local Worker): local + remote repo param, MCP then CLI', () => {
   const dirs = new Map<string, string>();
   let configHome: string;
   const saved: Record<string, string | undefined> = {};
@@ -120,9 +116,9 @@ describeOmni('multi-repo explore (Omni): local + remote repo param, MCP then CLI
   const writerEnv = (r: { repoId: string; db: string }): NodeJS.ProcessEnv => ({
     ...process.env, SPANNERCG_NO_WATCH: '1', SPANNERCG_TELEMETRY: '0',
     SPANNERCG_STORE_SOURCE: '1',
-    SPANNERCG_SPANNER_BACKEND: 'omni',
+    SPANNERCG_URL: WORKER_URL,
     SPANNERCG_SPANNER_DATABASE: r.db,
-    SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+    SPANNERCG_TOKEN: WRITE_TOKEN,
     SPANNERCG_REGISTRY_DATABASE: REG_DB,
     SPANNERCG_REGISTRY_REPO_ID: r.repoId,
   } as NodeJS.ProcessEnv);
@@ -131,13 +127,12 @@ describeOmni('multi-repo explore (Omni): local + remote repo param, MCP then CLI
    *  registryDatabase ONLY — never the SPANNERCG_SPANNER_DATABASE graph pin. */
   const readerEnv = (): NodeJS.ProcessEnv => ({
     ...process.env, SPANNERCG_TELEMETRY: '0',
-    SPANNERCG_SPANNER_BACKEND: 'omni',
-    SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+    SPANNERCG_URL: WORKER_URL,
+    SPANNERCG_TOKEN: WRITE_TOKEN,
     SPANNERCG_REGISTRY_DATABASE: REG_DB,
   } as NodeJS.ProcessEnv);
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
     for (const k of ENV_KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
     // Hermetic config home with NO config.json: machine coordinates resolve to
     // nothing — coordinates come only from the env each phase provides.
@@ -147,7 +142,7 @@ describeOmni('multi-repo explore (Omni): local + remote repo param, MCP then CLI
     __clearAttachCachesForTests();
 
     const { RegistryStore } = await import('../src/registry/registry-store');
-    const reg = await RegistryStore.create(omniRegistryCoords(REG_DB));
+    const reg = await RegistryStore.create(workerRegistryCoords(REG_DB));
     await reg.close();
 
     // Index all three codebases to the shared instance via the real CLI —
@@ -187,7 +182,7 @@ describeOmni('multi-repo explore (Omni): local + remote repo param, MCP then CLI
     localCg = await CodeGraph.openForQueries(dirs.get(LOCAL.repoId)!);
     handler = new ToolHandler(localCg);
     router = new RepoRouter({
-      backend: 'omni', gcpProjectId: 'default', instance: 'default', database: REG_DB, endpoint: OMNI_ENDPOINT, repoId: LOCAL.repoId,
+      ...workerRegistryCoords(REG_DB), repoId: LOCAL.repoId,
     });
     handler.setRepoRouter(router);
   }, 300_000);
@@ -205,12 +200,12 @@ describeOmni('multi-repo explore (Omni): local + remote repo param, MCP then CLI
       } catch { /* none */ }
       fs.rmSync(getDaemonRuntimeDir(canonical), { recursive: true, force: true });
     }
-    // Drop temporary registry and graph databases from local Omni (R2-9):
-    const regSt = RegistryStore.open(omniRegistryCoords(REG_DB));
+    // Drop temporary registry and graph databases from the local Worker (R2-9):
+    const regSt = RegistryStore.open(workerRegistryCoords(REG_DB));
     await regSt.dropDatabase().catch(() => undefined);
     await regSt.close().catch(() => undefined);
     for (const r of REPOS) {
-      const gSt = SpannerStore.open(omniGraphConfig(r.db));
+      const gSt = SpannerStore.open(workerGraphConfig(r.db));
       await gSt.dropDatabase().catch(() => undefined);
       await gSt.close().catch(() => undefined);
     }

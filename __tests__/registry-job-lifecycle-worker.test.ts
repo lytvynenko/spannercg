@@ -13,7 +13,7 @@
  * DONE with head_sha advanced. Also pins the live-job exclusion the CLI
  * surface relies on (#36 case 3).
  */
-import { it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -23,15 +23,14 @@ import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import { RegistryStore } from '../src/registry/registry-store';
 import { JobLedger, newJobId } from '../src/registry/job-ledger';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig, workerRegistryCoords } from './helpers/worker-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
   await initGrammars();
   await loadAllGrammars();
 });
 
-describeOmni('fused job lifecycle (claimed pushes) against local Omni', () => {
+describe('fused job lifecycle (claimed pushes) against the local Worker', () => {
   it('pushToSpanner runs as a job: DONE, head_sha, receipts; live job excludes', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-joblife-'));
     const suffix = process.pid % 10000;
@@ -53,9 +52,9 @@ describeOmni('fused job lifecycle (claimed pushes) against local Omni', () => {
     // registry pin (Layer 1 + repoId) activates the claim/ledger stage
     // against regDb.
     const pins: Record<string, string> = {
-      SPANNERCG_SPANNER_BACKEND: 'omni',
+      SPANNERCG_URL: WORKER_URL,
       SPANNERCG_SPANNER_DATABASE: graphDb,
-      SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+      SPANNERCG_TOKEN: WRITE_TOKEN,
       SPANNERCG_REGISTRY_DATABASE: regDb,
       SPANNERCG_REGISTRY_REPO_ID: REPO,
     };
@@ -77,7 +76,7 @@ describeOmni('fused job lifecycle (claimed pushes) against local Omni', () => {
       expect(first.registry).toBeTruthy();
       expect(first.registry!.filesPushed).toBe(1);
 
-      reg = RegistryStore.open(omniRegistryCoords(regDb));
+      reg = RegistryStore.open(workerRegistryCoords(regDb));
       const q = (reg as unknown as { q<T>(s: string, p?: object): Promise<T[]> }).q.bind(reg);
       const repoRow = (await q<{ head_sha: string; active_job_id: string | null }>(
         'SELECT head_sha, active_job_id FROM repos WHERE repo_id = @r', { r: REPO }
@@ -124,8 +123,7 @@ describeOmni('fused job lifecycle (claimed pushes) against local Omni', () => {
       const plan = await planDropRepo(reg, REPO);
       await executeDropRepo({
         reg,
-        openGraph: async (database) => SpannerStore.open(omniGraphConfig(database)),
-        createGraph: async (database) => SpannerStore.create(omniGraphConfig(database)),
+        openGraph: async (database) => SpannerStore.open(workerGraphConfig(database)),
         plan,
         unbindRoot: null,
       });
@@ -144,12 +142,12 @@ describeOmni('fused job lifecycle (claimed pushes) against local Omni', () => {
         else process.env[k] = v;
       }
       __clearAttachCachesForTests();
-      const cleanup = RegistryStore.open(omniRegistryCoords(regDb));
+      const cleanup = RegistryStore.open(workerRegistryCoords(regDb));
       await cleanup.dropDatabase().catch(() => undefined);
       await cleanup.close().catch(() => undefined);
       await reg?.close().catch(() => undefined);
       const { SpannerStore } = await import('../src/db/spanner-store');
-      const g = SpannerStore.open(omniGraphConfig(graphDb));
+      const g = SpannerStore.open(workerGraphConfig(graphDb));
       await g.dropDatabase().catch(() => undefined);
       await g.close().catch(() => undefined);
       cg.destroy();

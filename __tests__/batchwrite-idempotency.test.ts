@@ -24,46 +24,18 @@ import {
 import { pushRegistry } from '../src/registry/registry-push';
 import { createNodeAtDef } from '../src/extraction/scip-adapter';
 import { parseScipSymbol, symbolHash } from '../src/registry/symbol-parser';
-import type { SpannerConnectionProfile } from '../src/db/connection-profile';
+import { SpannerMutationGroup } from '../src/db/spanner-client';
 import type { Node, Edge, FileRecord, UnresolvedReference } from '../src/types';
 import type { QueryBuilder } from '../src/db/queries';
 
-type MutationOp = 'insert' | 'upsert' | 'update' | 'replace' | 'deleteRows';
 
-interface RecordedMutation {
-  op: MutationOp;
-  table: string;
-  arg: unknown;
-}
+type FakeMutationGroup = SpannerMutationGroup;
 
-class FakeMutationGroup {
-  readonly mutations: RecordedMutation[] = [];
-
-  insert(table: string, rows: unknown): void {
-    this.mutations.push({ op: 'insert', table, arg: rows });
-  }
-  upsert(table: string, rows: unknown): void {
-    this.mutations.push({ op: 'upsert', table, arg: rows });
-  }
-  update(table: string, rows: unknown): void {
-    this.mutations.push({ op: 'update', table, arg: rows });
-  }
-  replace(table: string, rows: unknown): void {
-    this.mutations.push({ op: 'replace', table, arg: rows });
-  }
-  deleteRows(table: string, keys: unknown): void {
-    this.mutations.push({ op: 'deleteRows', table, arg: keys });
-  }
-}
-
-const CLOUD_PROFILE: SpannerConnectionProfile = {
-  backend: 'cloud',
-  project: 'test-project',
-  instance: 'test-instance',
-};
+/** A stored BLOB, out of its wire form. */
+const bytes = (v: unknown): Buffer => Buffer.from((v as { $b64: string }).$b64, 'base64');
 
 function serializeKeyPart(v: unknown): string {
-  if (Buffer.isBuffer(v)) return `b:${v.toString('hex')}`;
+  if (v && typeof v === 'object') return JSON.stringify(v);
   return `${typeof v}:${String(v)}`;
 }
 
@@ -86,7 +58,7 @@ const TABLE_PK_COLS: Record<string, string[]> = {
  * semantics:
  *  - `insert`: fails with `ALREADY_EXISTS (code 6)` if the PK already exists!
  *  - `upsert`: idempotently inserts or overwrites the PK (`code 0`).
- *  - `deleteRows`: idempotently removes matching PKs (`code 0`).
+ *  - `delete`: idempotently removes matching PKs (`code 0`).
  */
 class FakePkSpannerDb {
   readonly tables = new Map<string, Map<string, Record<string, unknown>>>();
@@ -124,14 +96,13 @@ class FakePkSpannerDb {
     const stagedWrites: Array<{ table: string; pk: string; row: Record<string, unknown> | null }> = [];
     for (const m of group.mutations) {
       const tbl = this.tableMap(m.table);
-      if (m.op === 'deleteRows') {
-        const keys = Array.isArray(m.arg) ? m.arg : [m.arg];
-        for (const k of keys) {
+      if (m.op === 'delete') {
+        for (const k of m.keys) {
           stagedWrites.push({ table: m.table, pk: this.keyPk(k), row: null });
         }
         continue;
       }
-      const rows = (Array.isArray(m.arg) ? m.arg : [m.arg]) as Array<Record<string, unknown>>;
+      const rows = m.rows as Array<Record<string, unknown>>;
       for (const r of rows) {
         const pk = this.rowPk(m.table, r);
         if (m.op === 'insert' && tbl.has(pk)) {
@@ -242,9 +213,7 @@ class FakePkSpannerDb {
           .filter((r) => r.repo_id === repo)
           .map((r) => ({
             ...r,
-            ...(Buffer.isBuffer(r.symbol_hash)
-              ? { symbol_hash: (r.symbol_hash as Buffer).toString('base64') }
-              : {}),
+            symbol_hash: (r.symbol_hash as { $b64: string } | undefined)?.$b64, // queries return base64
           }));
         return [rows];
       }
@@ -257,7 +226,7 @@ class FakePkSpannerDb {
   ): Promise<T> {
     return fn({
       deleteRows: (table, keys) => {
-        const g = new FakeMutationGroup();
+        const g = new SpannerMutationGroup();
         g.deleteRows(table, keys);
         this.applyGroup(g);
       },
@@ -274,14 +243,12 @@ function makeFakeStores(): {
   regStore: RegistryStore;
 } {
   const fakeDb = new FakePkSpannerDb();
-  const fakeMod = { MutationGroup: FakeMutationGroup };
-  const fakeClient = { close: () => {} };
   const GraphCtor = SpannerStore as unknown as new (...args: unknown[]) => SpannerStore;
   const RegCtor = RegistryStore as unknown as new (...args: unknown[]) => RegistryStore;
   return {
     fakeDb,
-    graphStore: new GraphCtor(fakeMod, fakeClient, fakeDb, CLOUD_PROFILE),
-    regStore: new RegCtor(fakeMod, fakeClient, fakeDb, CLOUD_PROFILE),
+    graphStore: new GraphCtor(fakeDb),
+    regStore: new RegCtor(fakeDb),
   };
 }
 
@@ -334,7 +301,7 @@ function sampleGraphBundle(): {
   const dupRef: UnresolvedReference = {
     fromNodeId: nodes[0]!.id,
     referenceName: 'ext. dialContext',
-    referenceKind: 'call',
+    referenceKind: 'calls',
     line: 18,
     column: 6,
     filePath: 'pkg/handler.go',
@@ -343,7 +310,7 @@ function sampleGraphBundle(): {
   const distinctRef: UnresolvedReference = {
     fromNodeId: nodes[0]!.id,
     referenceName: 'ext.closeConn',
-    referenceKind: 'call',
+    referenceKind: 'calls',
     line: 20,
     column: 6,
     filePath: 'pkg/handler.go',
@@ -367,7 +334,7 @@ afterEach(() => {
   delete process.env.SPANNERCG_BATCHWRITE_GROUPS;
 });
 
-describe('T1: every BatchWrite path emits ONLY idempotent upsert/deleteRows mutations', () => {
+describe('T1: every BatchWrite path emits ONLY idempotent upsert/delete mutations', () => {
   it('storeFileBundles, insertEdges, deleteFiles, putFileContents, pushFileBundles, and purgeRepo emit zero insert mutations', async () => {
     const { fakeDb, graphStore, regStore } = makeFakeStores();
     const bundle = sampleGraphBundle();
@@ -409,8 +376,8 @@ describe('T1: every BatchWrite path emits ONLY idempotent upsert/deleteRows muta
 
     // Seed an index_jobs row so purgeRepo exercises all 4 BatchWrite drain tables.
     fakeDb.applyGroup(
-      Object.assign(new FakeMutationGroup(), {
-        mutations: [{ op: 'upsert' as const, table: 'index_jobs', arg: { repo_id: 'org/repo', job_id: 'j1' } }],
+      Object.assign(new SpannerMutationGroup(), {
+        mutations: [{ op: 'upsert' as const, table: 'index_jobs', rows: [{ repo_id: 'org/repo', job_id: 'j1' }] }],
       }),
     );
     await regStore.purgeRepo('org/repo');
@@ -419,7 +386,7 @@ describe('T1: every BatchWrite path emits ONLY idempotent upsert/deleteRows muta
     for (const g of fakeDb.allEmittedGroups) {
       expect(g.mutations.length).toBeGreaterThan(0);
       for (const m of g.mutations) {
-        expect(['upsert', 'deleteRows']).toContain(m.op);
+        expect(['upsert', 'delete']).toContain(m.op);
       }
     }
   });
@@ -432,7 +399,7 @@ describe('T2: PK-table BatchWrite replay, subset retry, and deterministicRefId',
     // and is resent on retry (exact customer failure mode from 27e1e24):
     const controlDb = new FakePkSpannerDb();
     controlDb.ambiguousCommitOnUnresolvedRef = true;
-    const rawInsertGroup = new FakeMutationGroup();
+    const rawInsertGroup = new SpannerMutationGroup();
     rawInsertGroup.insert('unresolved_refs', { ref_id: 'fixed-uuid-1' });
     const { runBatchWriteChunkWithRetry } = await import('../src/db/batch-budget');
     await expect(
@@ -489,7 +456,7 @@ describe('T2: PK-table BatchWrite replay, subset retry, and deterministicRefId',
     const base: UnresolvedReference = {
       fromNodeId: 'function:deadbeef',
       referenceName: 'a'.repeat(2500) + '_suffixA',
-      referenceKind: 'call',
+      referenceKind: 'calls',
       line: 42,
       column: 7,
       filePath: 'pkg/service.go',
@@ -527,21 +494,21 @@ describe('F4(b): Registry per-group mutation budget, reverse-order safety, and f
     // Seed 6 old defs (0..5) and 4 old refs (0..3) in fakeDb, plus old receipt 'fp-old'.
     for (let i = 0; i < 6; i++) {
       fakeDb.applyGroup(
-        Object.assign(new FakeMutationGroup(), {
-          mutations: [{ op: 'upsert' as const, table: 'symbol_defs', arg: { repo_id: 'r', file_path: 'zz_gen.go', symbol_hash: mkHash(i), symbol_norm: `s${i}` } }],
+        Object.assign(new SpannerMutationGroup(), {
+          mutations: [{ op: 'upsert' as const, table: 'symbol_defs', rows: [{ repo_id: 'r', file_path: 'zz_gen.go', symbol_hash: { $b64: mkHash(i).toString('base64') }, symbol_norm: `s${i}` }] }],
         }),
       );
     }
     for (let i = 0; i < 4; i++) {
       fakeDb.applyGroup(
-        Object.assign(new FakeMutationGroup(), {
-          mutations: [{ op: 'upsert' as const, table: 'symbol_refs', arg: { repo_id: 'r', file_path: 'zz_gen.go', symbol_hash: mkHash(100 + i), edge_kind: 'calls' } }],
+        Object.assign(new SpannerMutationGroup(), {
+          mutations: [{ op: 'upsert' as const, table: 'symbol_refs', rows: [{ repo_id: 'r', file_path: 'zz_gen.go', symbol_hash: { $b64: mkHash(100 + i).toString('base64') }, edge_kind: 'calls' }] }],
         }),
       );
     }
     fakeDb.applyGroup(
-      Object.assign(new FakeMutationGroup(), {
-        mutations: [{ op: 'upsert' as const, table: 'registry_files', arg: { repo_id: 'r', file_path: 'zz_gen.go', fingerprint: 'fp-old' } }],
+      Object.assign(new SpannerMutationGroup(), {
+        mutations: [{ op: 'upsert' as const, table: 'registry_files', rows: [{ repo_id: 'r', file_path: 'zz_gen.go', fingerprint: 'fp-old' }] }],
       }),
     );
 
@@ -587,8 +554,8 @@ describe('F4(b): Registry per-group mutation budget, reverse-order safety, and f
     for (const g of fakeDb.allEmittedGroups) {
       let mods = 0;
       for (const m of g.mutations) {
-        const count = Array.isArray(m.arg) ? m.arg.length : 1;
-        if (m.op === 'deleteRows') mods += count * 2;
+        const count = m.op === 'delete' ? m.keys.length : m.rows.length;
+        if (m.op === 'delete') mods += count * 2;
         else if (m.table === 'symbol_defs') mods += count * 11;
         else if (m.table === 'symbol_refs') mods += count * 14;
         else if (m.table === 'registry_files') mods += count * 3;
@@ -598,9 +565,9 @@ describe('F4(b): Registry per-group mutation budget, reverse-order safety, and f
 
     // (2) Heal on re-run without FAIL_AFTER (still applying groups in reverse order!):
     delete process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER;
-    const currentDefKeys = [...(fakeDb.tables.get('symbol_defs')?.values() ?? [])].map((r) => r.symbol_hash as Buffer);
+    const currentDefKeys = [...(fakeDb.tables.get('symbol_defs')?.values() ?? [])].map((r) => bytes(r.symbol_hash));
     const currentRefKeys = [...(fakeDb.tables.get('symbol_refs')?.values() ?? [])].map((r) => ({
-      hash: r.symbol_hash as Buffer,
+      hash: bytes(r.symbol_hash),
       edgeKind: String(r.edge_kind),
     }));
     await regStore.pushFileBundles(
@@ -640,14 +607,14 @@ describe('F4(b): Registry per-group mutation budget, reverse-order safety, and f
         if (row.repo_id === repoId && target.has(String(row.file_path))) {
           const p = String(row.file_path);
           if (!defKeys.has(p)) defKeys.set(p, []);
-          defKeys.get(p)!.push(row.symbol_hash as Buffer);
+          defKeys.get(p)!.push(bytes(row.symbol_hash));
         }
       }
       for (const row of fakeDb.tables.get('symbol_refs')?.values() ?? []) {
         if (row.repo_id === repoId && target.has(String(row.file_path))) {
           const p = String(row.file_path);
           if (!refKeys.has(p)) refKeys.set(p, []);
-          refKeys.get(p)!.push({ hash: row.symbol_hash as Buffer, edgeKind: String(row.edge_kind) });
+          refKeys.get(p)!.push({ hash: bytes(row.symbol_hash), edgeKind: String(row.edge_kind) });
         }
       }
       return { defKeys, refKeys };

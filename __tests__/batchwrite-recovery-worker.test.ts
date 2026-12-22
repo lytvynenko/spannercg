@@ -7,12 +7,12 @@
  */
 
 /**
- * End-to-end Spanner Omni integration suite for BatchWrite replay idempotency,
+ * End-to-end the local Worker integration suite for BatchWrite replay idempotency,
  * Stage-1 crash & orphan healing (`T3`, `T4`, `F6`), and registry `MAX_GROUP_MODS`
  * receipt-last splitting (`F4(b)`).
  */
 
-import { it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -25,21 +25,14 @@ import { pushRegistry } from '../src/registry/registry-push';
 import { JobLedger, newJobId } from '../src/registry/job-ledger';
 import type { QueryBuilder } from '../src/db/queries';
 import type { UnresolvedReference } from '../src/types';
-import {
-  describeOmni,
-  omniGraphConfig,
-  omniRegistryConfig,
-  omniRegistryCoords,
-  requireOrSkipOmni,
-} from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig, workerRegistryConfig, workerRegistryCoords } from './helpers/worker-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
   await initGrammars();
   await loadAllGrammars();
 });
 
-// ---- minimal SCIP proto3 helpers for F4(b) Omni test ----
+// ---- minimal SCIP proto3 helpers for F4(b) the local Worker test ----
 function varint(n: number): number[] {
   const out: number[] = [];
   do {
@@ -73,8 +66,8 @@ function scipDoc(relPath: string, parts: number[][]): number[] {
   return lenDelim(2, [...str(1, relPath), ...parts.flat()]);
 }
 
-describeOmni('BatchWrite replay idempotency & crash recovery against local Omni', () => {
-  it('T3: calling storeFileBundles twice on real Omni produces zero ALREADY_EXISTS and 1:1 unresolved_refs count', async () => {
+describe('BatchWrite replay idempotency & crash recovery against the local Worker', () => {
+  it('T3: calling storeFileBundles twice on the local Worker produces zero ALREADY_EXISTS and 1:1 unresolved_refs count', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-bw-t3-'));
     const dbName = `cg-it-bwt3-${process.pid % 10000}-${Date.now() % 10000}`;
     let store: SpannerStore | null = null;
@@ -119,7 +112,7 @@ describeOmni('BatchWrite replay idempotency & crash recovery against local Omni'
       };
       const bundle = { nodes, edges, refs: [dupRef, { ...dupRef }, otherRef], file };
 
-      store = await SpannerStore.create(omniGraphConfig(dbName));
+      store = await SpannerStore.create(workerGraphConfig(dbName));
       await store.storeFileBundles([bundle]);
       const countAfterFirst = await store.getUnresolvedReferencesCount();
       expect(countAfterFirst).toBe(3);
@@ -169,7 +162,7 @@ describeOmni('BatchWrite replay idempotency & crash recovery against local Omni'
       const queries = (cg as unknown as { queries: QueryBuilder }).queries;
       const raw = (queries as unknown as { db: Parameters<typeof pushGraphToSpanner>[0]['raw'] }).db;
 
-      store = await SpannerStore.create(omniGraphConfig(dbName));
+      store = await SpannerStore.create(workerGraphConfig(dbName));
 
       // Simulate a crash right after Slab-0 Stage 1 (`nodes` + a legacy random-UUID
       // `unresolved_refs` row landed on Spanner, `files` table still has ZERO rows!).
@@ -181,6 +174,7 @@ describeOmni('BatchWrite replay idempotency & crash recovery against local Omni'
             id: n.id,
             kind: n.kind,
             name: n.name,
+            name_lower: n.name.toLowerCase(),
             qualified_name: n.qualifiedName,
             file_path: n.filePath,
             language: n.language,
@@ -271,6 +265,7 @@ describeOmni('BatchWrite replay idempotency & crash recovery against local Omni'
           id: gammaNodes[0]!.id,
           kind: gammaNodes[0]!.kind,
           name: gammaNodes[0]!.name,
+          name_lower: gammaNodes[0]!.name.toLowerCase(),
           qualified_name: gammaNodes[0]!.qualifiedName,
           file_path: 'gamma.go',
           language: 'go',
@@ -319,9 +314,9 @@ describeOmni('BatchWrite replay idempotency & crash recovery against local Omni'
     }
   }, 180_000);
 
-  it('F4(b): Registry receipt-last multi-group split under SPANNERCG_REGISTRY_MAX_GROUP_MODS=100 converges on Omni', async () => {
+  it('F4(b): Registry receipt-last multi-group split under SPANNERCG_REGISTRY_MAX_GROUP_MODS=100 converges on the local Worker', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-bw-f4b-'));
-    const cfg = omniRegistryCoords(`cg-it-bwf4b-${process.pid % 10000}-${Date.now() % 10000}`);
+    const cfg = workerRegistryCoords(`cg-it-bwf4b-${process.pid % 10000}-${Date.now() % 10000}`);
     let regStore: RegistryStore | null = null;
     const savedMaxMods = process.env.SPANNERCG_REGISTRY_MAX_GROUP_MODS;
     try {
@@ -415,10 +410,8 @@ describeOmni('BatchWrite replay idempotency & crash recovery against local Omni'
     let graphStore: SpannerStore | null = null;
     let regStore: RegistryStore | null = null;
     const savedEnv: Record<string, string | undefined> = {};
-    const ENV_KEYS = [
-      'SPANNERCG_SPANNER_BACKEND',
+    const ENV_KEYS = ['SPANNERCG_URL', 'SPANNERCG_TOKEN', 
       'SPANNERCG_SPANNER_DATABASE',
-      'SPANNERCG_SPANNER_ENDPOINT',
       'SPANNERCG_REGISTRY_DATABASE',
       'SPANNERCG_REGISTRY_REPO_ID',
       'SPANNERCG_JOB_TTL_MS',
@@ -437,14 +430,14 @@ describeOmni('BatchWrite replay idempotency & crash recovery against local Omni'
         "import { targetFn } from './a';\nexport function changedCaller(): number {\n  return targetFn();\n}\n",
       );
 
-      const gCfg = omniGraphConfig(graphDbName);
-      const rCfg = omniRegistryConfig(regDbName, 'org/heal-edges');
+      const gCfg = workerGraphConfig(graphDbName);
+      const rCfg = workerRegistryConfig(regDbName, 'org/heal-edges');
       graphStore = await SpannerStore.create(gCfg);
-      regStore = await RegistryStore.create(omniRegistryCoords(regDbName));
+      regStore = await RegistryStore.create(workerRegistryCoords(regDbName));
 
-      process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
+      process.env.SPANNERCG_URL = WORKER_URL;
       process.env.SPANNERCG_SPANNER_DATABASE = graphDbName;
-      process.env.SPANNERCG_SPANNER_ENDPOINT = gCfg.endpoint!;
+      process.env.SPANNERCG_TOKEN = WRITE_TOKEN;
       process.env.SPANNERCG_REGISTRY_DATABASE = regDbName;
       process.env.SPANNERCG_REGISTRY_REPO_ID = rCfg.repoId;
       process.env.SPANNERCG_JOB_TTL_MS = '5000';

@@ -7,7 +7,7 @@
  */
 
 /**
- * Engineer-attach E2E over local Omni (CUJ J3): a writer onboards a repo
+ * Engineer-attach E2E over the local Worker (CUJ J3): a writer onboards a repo
  * (graph + registry) committing ONLY `{ repoId }` — coordinates ride the
  * environment (the CI-writer signature) — then a READER directory that also
  * commits ONLY `{ repoId }` — no coordinates, no local index, not even the
@@ -15,9 +15,8 @@
  * coordinates from the MACHINE config, and serves real queries. Also pins
  * the not-registered failure text.
  *
- * Gated: runs only when SPANNERCG_OMNI_ENDPOINT is set (e.g. localhost:15000).
  */
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -26,7 +25,7 @@ import CodeGraph from '../src/index';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
 import { SpannerStore } from '../src/db/spanner-store';
 import { RegistryStore } from '../src/registry/registry-store';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig, workerRegistryCoords } from './helpers/worker-test-env';
 
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
 
@@ -35,22 +34,19 @@ const GRAPH_DB = `cg-j3-${uniq}`;
 const REG_DB = `cg-j3reg-${uniq}`;
 const REPO_ID = `acme/j3-demo-${uniq}`;
 
-const ENV_KEYS = [
-  'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_PROJECT',
-  'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_REGISTRY_ENDPOINT', 'SPANNERCG_SPANNER_ENDPOINT',
-  'SPANNERCG_SPANNER_INSTANCE', 'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_PROJECT',
+const ENV_KEYS = ['SPANNERCG_URL', 'SPANNERCG_TOKEN', 
+  'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_SPANNER_DATABASE',
   'XDG_CONFIG_HOME', 'APPDATA',
 ];
 
-describeOmni('engineer-attach E2E (Omni)', () => {
+describe('engineer-attach E2E (the local Worker)', () => {
   let writerDir: string;
   let readerDir: string;
   let configHome: string;
   const saved: Record<string, string | undefined> = {};
   const graphs: CodeGraph[] = [];
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
 
     for (const k of ENV_KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
 
@@ -63,7 +59,7 @@ describeOmni('engineer-attach E2E (Omni)', () => {
     const cfgDir = path.join(configHome, 'spannercg');
     fs.mkdirSync(cfgDir, { recursive: true });
     fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({
-      backend: 'omni', registryDatabase: REG_DB, endpoint: OMNI_ENDPOINT,
+      url: WORKER_URL, token: WRITE_TOKEN, registryDatabase: REG_DB,
     }));
 
     // ── Writer: onboard a tiny repo (graph push + registry record). The
@@ -82,15 +78,15 @@ describeOmni('engineer-attach E2E (Omni)', () => {
     execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'fixture'], { cwd: writerDir });
     // Create the registry DB, then index (push + register) via the real CLI.
     const { RegistryStore } = await import('../src/registry/registry-store');
-    const reg = await RegistryStore.create(omniRegistryCoords(REG_DB));
+    const reg = await RegistryStore.create(workerRegistryCoords(REG_DB));
     await reg.close();
     execFileSync(process.execPath, [CLI, 'index', writerDir, '--force'], {
       stdio: 'pipe', timeout: 120_000,
       env: {
         ...process.env, SPANNERCG_NO_WATCH: '1', SPANNERCG_TELEMETRY: '0',
-        SPANNERCG_SPANNER_BACKEND: 'omni',
+        SPANNERCG_URL: WORKER_URL,
         SPANNERCG_SPANNER_DATABASE: GRAPH_DB,
-        SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+        SPANNERCG_TOKEN: WRITE_TOKEN,
         SPANNERCG_REGISTRY_DATABASE: REG_DB,
         SPANNERCG_REGISTRY_REPO_ID: REPO_ID,
       },
@@ -108,11 +104,11 @@ describeOmni('engineer-attach E2E (Omni)', () => {
     for (const cg of graphs) {
       try { await cg.close(); } catch { /* teardown best-effort */ }
     }
-    // Drop temporary registry and graph databases from local Omni (R2-9):
-    const regSt = RegistryStore.open(omniRegistryCoords(REG_DB));
+    // Drop temporary registry and graph databases from the local Worker (R2-9):
+    const regSt = RegistryStore.open(workerRegistryCoords(REG_DB));
     await regSt.dropDatabase().catch(() => undefined);
     await regSt.close().catch(() => undefined);
-    const gSt = SpannerStore.open(omniGraphConfig(GRAPH_DB));
+    const gSt = SpannerStore.open(workerGraphConfig(GRAPH_DB));
     await gSt.dropDatabase().catch(() => undefined);
     await gSt.close().catch(() => undefined);
     for (const k of ENV_KEYS) {

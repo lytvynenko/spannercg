@@ -7,8 +7,8 @@
  */
 
 /**
- * Cross-repo serving FAILURE MATRIX over a real Spanner endpoint (Omni) —
- * E3 / task #54. Gate: SPANNERCG_OMNI_ENDPOINT=host:port.
+ * Cross-repo serving FAILURE MATRIX over a real Spanner endpoint (the local Worker) —
+ * E3 / task #54.
  *
  * Machine-config-only model: every fixture repo commits ONLY `{ repoId }`;
  * the writer phase pins coordinates per push via env (SPANNERCG_SPANNER_*
@@ -22,7 +22,7 @@
  * crash the handler.
  */
 
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -33,21 +33,19 @@ import { RepoRouter } from '../src/mcp/repo-router';
 import { ToolHandler } from '../src/mcp/tools';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
 import CodeGraph from '../src/index';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig, workerRegistryCoords } from './helpers/worker-test-env';
 
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
 const SECRET = 'sk-live-XREPO-NOLEAK-9f2c';
 
 const RUN = Date.now().toString(36);
 const REG = `cg-xrf-reg-${RUN}`;
-const cfg = (database: string) => omniGraphConfig(database);
+const cfg = (database: string) => workerGraphConfig(database);
 
 /** Env keys that carry cloud coordinates (or point at the machine config) —
  *  saved + stripped in beforeAll, restored in afterAll. */
-const ENV_KEYS = [
-  'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_PROJECT', 'SPANNERCG_SPANNER_INSTANCE',
-  'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_ENDPOINT', 'SPANNERCG_REGISTRY_PROJECT',
-  'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_REGISTRY_ENDPOINT',
+const ENV_KEYS = ['SPANNERCG_URL', 'SPANNERCG_TOKEN', 
+  'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_REGISTRY_DATABASE',
   'SPANNERCG_REGISTRY_REPO_ID', 'XDG_CONFIG_HOME', 'APPDATA',
 ];
 
@@ -59,9 +57,9 @@ function writerEnv(gdb: string, repoId: string, extra: Record<string, string> = 
     ...process.env,
     SPANNERCG_NO_WATCHDOG: '1', SPANNERCG_WASM_RELAUNCHED: '1',
     SPANNERCG_STORE_SOURCE: '1',
-    SPANNERCG_SPANNER_BACKEND: 'omni',
+    SPANNERCG_URL: WORKER_URL,
     SPANNERCG_SPANNER_DATABASE: gdb,
-    SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+    SPANNERCG_TOKEN: WRITE_TOKEN,
     SPANNERCG_REGISTRY_DATABASE: REG,
     SPANNERCG_REGISTRY_REPO_ID: repoId,
     ...extra,
@@ -102,7 +100,7 @@ function makeRepo(gdb: string, repoId: string, files: Record<string, string>, ex
 
 const graphDbs: string[] = [];
 
-describeOmni('cross-repo serving failure matrix (Omni)', () => {
+describe('cross-repo serving failure matrix (the local Worker)', () => {
   let handler: ToolHandler;
   let localCg: CodeGraph;
   let router: RepoRouter;
@@ -116,8 +114,7 @@ describeOmni('cross-repo serving failure matrix (Omni)', () => {
   const DUPE1 = 'acme/team-a/payments';
   const DUPE2 = 'acme/team-b/payments';
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
     for (const k of ENV_KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
     // Hermetic config home with NO config.json: machine coordinates resolve to
     // nothing — the only cloud coordinates any phase sees are the env pins.
@@ -153,7 +150,7 @@ describeOmni('cross-repo serving failure matrix (Omni)', () => {
 
     localCg = await CodeGraph.open(dirs[1]!); // local-svc
     handler = new ToolHandler(localCg);
-    router = new RepoRouter({ backend: 'omni', instance: 'default', gcpProjectId: 'default', database: REG, endpoint: OMNI_ENDPOINT, repoId: '' });
+    router = new RepoRouter({ ...workerRegistryCoords(REG), repoId: '' });
     handler.setRepoRouter(router);
   }, 300_000);
 
@@ -261,7 +258,7 @@ describeOmni('cross-repo serving failure matrix (Omni)', () => {
   // ── F9: registry unreachable → cross-repo degrades, local intact ──
   it('F9: a router pointed at an unreachable registry fails cross-repo gracefully, never isError', async () => {
     const badHandler = new ToolHandler(localCg);
-    badHandler.setRepoRouter(new RepoRouter({ backend: 'omni', instance: 'default', gcpProjectId: 'default', database: REG, endpoint: 'localhost:1', repoId: '' }));
+    badHandler.setRepoRouter(new RepoRouter({ url: 'http://localhost:1', token: WRITE_TOKEN, database: REG, repoId: '' }));
     const t0 = Date.now();
     const r = await badHandler.execute('spannercg_explore', { query: 'x', repo: 'good-lib' });
     expect(r.isError).not.toBe(true); // outage is environmental, success-shaped
@@ -373,7 +370,7 @@ describeOmni('cross-repo serving failure matrix (Omni)', () => {
   // ── F17: list_repos during a registry outage → success-shaped (doctrine) ──
   it('F17: spannercg_list_repos during a registry outage is success-shaped, never isError', async () => {
     const badHandler = new ToolHandler(localCg);
-    badHandler.setRepoRouter(new RepoRouter({ backend: 'omni', instance: 'default', gcpProjectId: 'default', database: REG, endpoint: 'localhost:1', repoId: '' }));
+    badHandler.setRepoRouter(new RepoRouter({ url: 'http://localhost:1', token: WRITE_TOKEN, database: REG, repoId: '' }));
     const r = await badHandler.execute('spannercg_list_repos', {});
     expect(r.isError).not.toBe(true); // NOT an "internal error"
     expect(text(r).toLowerCase()).toMatch(/unreachable|unavailable|retry/);
@@ -395,27 +392,6 @@ describeOmni('cross-repo serving failure matrix (Omni)', () => {
     expect(r.isError).not.toBe(true);
     expect(text(r).toLowerCase()).not.toContain('internal spannercg error');
     expect(text(r)).not.toMatch(/at .*\(.*:\d+:\d+\)/); // no stack frame
-  }, 60_000);
-
-  // ── F19: push to a DB WITHOUT the file_contents table does NOT hard-fail ──
-  it('F19: storing bodies to a pre-file_contents DB degrades (no throw), matching the read path', async () => {
-    // A dedicated DB (don't disturb the shared fixtures): index it, drop its
-    // file_contents table to simulate an old-schema DB, then a body write must
-    // NOT throw (it skips, like the read path).
-    const gdb = `cg-xrf-notable-${RUN}`;
-    makeRepo(gdb, 'acme/notable', {
-      'lib.ts': 'export function tblFn(): number { return 1; }\n',
-    });
-    graphDbs.push(gdb);
-    const store = SpannerStore.open(cfg(gdb));
-    try {
-      await (store as unknown as { db: { updateSchema(ddl: string[]): Promise<[{ promise(): Promise<unknown> }]> } })
-        .db.updateSchema(['DROP TABLE file_contents']).then(([op]) => op.promise());
-      await expect(store.putFileContents([{ path: 'lib.ts', content: 'x', contentHash: 'h' }])).resolves.toBeUndefined();
-      expect((await store.getFileContents(['lib.ts'])).size).toBe(0); // reads degrade too
-    } finally {
-      await store.close().catch(() => undefined);
-    }
   }, 60_000);
 
   // ── F20: a hostile repoId can't make the synthetic root escape to disk ──

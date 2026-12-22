@@ -7,9 +7,8 @@
  */
 
 /**
- * Task #25 (stateless writer) integration tests against a local Spanner Omni.
- * Runs only when SPANNERCG_OMNI_ENDPOINT is set (e.g. localhost:15000) and
- * reachable — same gate as scip-sync-omni.test.ts.
+ * Task #25 (stateless writer) integration tests against a the local Worker.
+ * reachable — same gate as scip-sync-worker.test.ts.
  *
  *  1. Derivation-aware push fingerprints: an unchanged repo pushes nothing;
  *     an ARTIFACT-ONLY refresh (regenerated corpus, byte-identical sources)
@@ -23,7 +22,7 @@
  * the explicit single-database CI mode.
  */
 
-import { it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -33,11 +32,10 @@ import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import { SpannerStore } from '../src/db/spanner-store';
 import { pushGraphToSpanner } from '../src/db/spanner-push';
 import type { QueryBuilder } from '../src/db/queries';
-import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig } from './helpers/worker-test-env';
 
 let xdgHome = '';
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
   await initGrammars();
   await loadAllGrammars();
   xdgHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-sw-xdg-'));
@@ -70,7 +68,7 @@ function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   };
 }
 
-// ---- minimal proto3 writer (same as scip-sync-omni.test.ts) ----------------
+// ---- minimal proto3 writer (same as scip-sync-worker.test.ts) ----------------
 function varint(n: number): number[] {
   const out: number[] = [];
   do { let b = n & 0x7f; n = Math.floor(n / 128); if (n > 0) b |= 0x80; out.push(b); } while (n > 0);
@@ -89,11 +87,11 @@ const SYM = { greet: 'scip-x npm t 1 `a.ts`/greet().', hello: 'scip-x npm t 1 `b
 const A_TS = "export function greet(): string {\n  return 'hi';\n}\n";
 const B_TS = "import { greet } from './a';\nexport function hello(): string {\n  return greet();\n}\n";
 
-describeOmni('stateless writer against local Omni (integration)', () => {
+describe('stateless writer against the local Worker (integration)', () => {
   it('push fingerprints: no-op when unchanged; artifact-only refresh re-pushes exactly the covered file', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-fp-it-'));
     const dbName = `cg-it-fingerp-${process.pid % 10000}`;
-    const cfg = omniGraphConfig(dbName);
+    const cfg = workerGraphConfig(dbName);
 
     const writeScip = (withExtraARef: boolean) => {
       const aParts = [occ(0, SYM.greet, 1), ...(withExtraARef ? [occ(2, SYM.greet)] : [])];
@@ -115,7 +113,7 @@ describeOmni('stateless writer against local Omni (integration)', () => {
       const raw = (queries as unknown as { db: Parameters<typeof pushGraphToSpanner>[0]['raw'] }).db;
       store = await SpannerStore.create(cfg);
 
-      const first = await pushGraphToSpanner({ raw, queries, store, projectRoot: dir, full: true });
+      const first = await pushGraphToSpanner({ raw, queries, store, projectRoot: dir });
       expect(first.filesPushed).toBe(2);
 
       // Same repo, same artifact: composite fingerprints agree remote/local.
@@ -152,9 +150,9 @@ describeOmni('stateless writer against local Omni (integration)', () => {
       const cli = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
       execFileSync(process.execPath, [cli, 'index', '--no-local-state', '--quiet', dir], {
         env: childEnv({
-          SPANNERCG_SPANNER_BACKEND: 'omni',
+          SPANNERCG_URL: WORKER_URL,
           SPANNERCG_SPANNER_DATABASE: dbName,
-          SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+          SPANNERCG_TOKEN: WRITE_TOKEN,
         }),
         stdio: 'pipe',
         timeout: 90_000,
@@ -166,7 +164,7 @@ describeOmni('stateless writer against local Omni (integration)', () => {
       expect(fs.readdirSync(dir).sort()).toEqual(['a.ts', 'b.ts']);
 
       // a remote reader sees the pushed graph
-      store = SpannerStore.open(omniGraphConfig(dbName));
+      store = SpannerStore.open(workerGraphConfig(dbName));
       const greet = (await store.getNodesByName('greet')).find((n) => n.filePath === 'a.ts');
       expect(greet).toBeTruthy();
     } finally {
@@ -177,7 +175,7 @@ describeOmni('stateless writer against local Omni (integration)', () => {
   }, 120_000);
 });
 
-describeOmni('level 2: stateless incremental sync (integration)', () => {
+describe('level 2: stateless incremental sync (integration)', () => {
   it('hydrate → sync → push ≡ full index (golden oracle), with reattach + retry + removal', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-l2-it-'));
     const dbName = `cg-it-lvltwo-${process.pid % 10000}`;
@@ -196,8 +194,8 @@ describeOmni('level 2: stateless incremental sync (integration)', () => {
       await seed.indexAll({});
       const q0 = (seed as unknown as { queries: QueryBuilder }).queries;
       const raw0 = (q0 as unknown as { db: Parameters<typeof pushGraphToSpanner>[0]['raw'] }).db;
-      store = await SpannerStore.create(omniGraphConfig(dbName));
-      await pushGraphToSpanner({ raw: raw0, queries: q0, store, projectRoot: dir, full: true });
+      store = await SpannerStore.create(workerGraphConfig(dbName));
+      await pushGraphToSpanner({ raw: raw0, queries: q0, store, projectRoot: dir });
       seed.destroy();
 
       // The CI-runner premise: NO local state survives.
@@ -216,9 +214,9 @@ describeOmni('level 2: stateless incremental sync (integration)', () => {
       // signature under the machine-config model).
       execFileSync(process.execPath, [cli, 'sync', '--quiet', dir], {
         env: childEnv({
-          SPANNERCG_SPANNER_BACKEND: 'omni',
+          SPANNERCG_URL: WORKER_URL,
           SPANNERCG_SPANNER_DATABASE: dbName,
-          SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+          SPANNERCG_TOKEN: WRITE_TOKEN,
         }),
         stdio: 'pipe',
         timeout: 90_000,
@@ -276,8 +274,8 @@ describeOmni('level 2: stateless incremental sync (integration)', () => {
       await seed.indexAll({});
       const q0 = (seed as unknown as { queries: QueryBuilder }).queries;
       const raw0 = (q0 as unknown as { db: Parameters<typeof pushGraphToSpanner>[0]['raw'] }).db;
-      store = await SpannerStore.create(omniGraphConfig(dbName));
-      await pushGraphToSpanner({ raw: raw0, queries: q0, store, projectRoot: dir, full: true });
+      store = await SpannerStore.create(workerGraphConfig(dbName));
+      await pushGraphToSpanner({ raw: raw0, queries: q0, store, projectRoot: dir });
       seed.destroy();
 
       fs.rmSync(path.join(dir, '.spannercg'), { recursive: true, force: true });
@@ -290,9 +288,9 @@ describeOmni('level 2: stateless incremental sync (integration)', () => {
       const cli = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
       execFileSync(process.execPath, [cli, 'sync', '--quiet', dir], {
         env: childEnv({
-          SPANNERCG_SPANNER_BACKEND: 'omni',
+          SPANNERCG_URL: WORKER_URL,
           SPANNERCG_SPANNER_DATABASE: dbName,
-          SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+          SPANNERCG_TOKEN: WRITE_TOKEN,
         }),
         stdio: 'pipe',
         timeout: 90_000,

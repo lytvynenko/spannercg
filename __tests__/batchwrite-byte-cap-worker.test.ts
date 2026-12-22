@@ -8,7 +8,7 @@
 
 /**
  * Byte-budgeted BatchWrite, end-to-end (the roslyn 237MB-request fix), against
- * local Omni. Gate: SPANNERCG_OMNI_ENDPOINT (skipped otherwise).
+ * the local Worker.
  *
  * The same indexed graph is pushed twice: once with the byte budget starved to
  * its 4KiB floor (every fat group forced into its own request — the
@@ -18,7 +18,7 @@
  * push proves fat rows can no longer pile into one oversized request.
  */
 
-import { it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -27,15 +27,14 @@ import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import { SpannerStore } from '../src/db/spanner-store';
 import { pushGraphToSpanner } from '../src/db/spanner-push';
 import type { QueryBuilder } from '../src/db/queries';
-import { describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { workerGraphConfig } from './helpers/worker-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
   await initGrammars();
   await loadAllGrammars();
 });
 
-describeOmni('byte-budgeted batchWrite against local Omni', () => {
+describe('byte-budgeted batchWrite against the local Worker', () => {
   it('a starved byte budget (4KiB floor) and the default budget produce identical graphs', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-bytecap-'));
     const dbA = `cg-it-bcap-a-${process.pid % 10000}`;
@@ -59,13 +58,13 @@ describeOmni('byte-budgeted batchWrite against local Omni', () => {
 
       // Push A: starved budget → many tiny requests.
       process.env.SPANNERCG_BATCHWRITE_MAX_BYTES = '10'; // clamps to the 4KiB floor
-      storeA = await SpannerStore.create(omniGraphConfig(dbA));
-      await pushGraphToSpanner({ raw, queries, store: storeA, projectRoot: dir, full: true });
+      storeA = await SpannerStore.create(workerGraphConfig(dbA));
+      await pushGraphToSpanner({ raw, queries, store: storeA, projectRoot: dir });
 
       // Push B: default budget.
       delete process.env.SPANNERCG_BATCHWRITE_MAX_BYTES;
-      storeB = await SpannerStore.create(omniGraphConfig(dbB));
-      await pushGraphToSpanner({ raw, queries, store: storeB, projectRoot: dir, full: true });
+      storeB = await SpannerStore.create(workerGraphConfig(dbB));
+      await pushGraphToSpanner({ raw, queries, store: storeB, projectRoot: dir });
       cg.destroy();
 
       const a = await storeA.dumpGraphForVerification();

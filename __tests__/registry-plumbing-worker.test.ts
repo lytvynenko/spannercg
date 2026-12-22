@@ -7,23 +7,22 @@
  */
 
 /**
- * Registry phase 0 plumbing against local Omni (SPANNERCG_OMNI_ENDPOINT):
+ * Registry phase 0 plumbing against the local Worker:
  * the two narrow read-write-transaction capabilities the §4 protocol needs —
  * casMetadata (the fence key) and stampMetadataAtomic (the guarded stamp).
  * Nothing in the product calls these yet; this suite pins their semantics
  * before phase 3 does.
  */
-import { it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import { SpannerStore } from '../src/db/spanner-store';
-import { describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { workerGraphConfig } from './helpers/worker-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
 });
 
-describeOmni('registry plumbing: CAS + guarded stamp (Omni)', () => {
+describe('registry plumbing: CAS + guarded stamp (the local Worker)', () => {
   it('fence CAS and guarded stamp enforce epoch semantics', async () => {
-    const cfg = omniGraphConfig(`cg-it-plumb-${process.pid % 10000}`);
+    const cfg = workerGraphConfig(`cg-it-plumb-${process.pid % 10000}`);
     const store = await SpannerStore.create(cfg);
     const FENCE = 'writer_epoch:square/okhttp';
     try {

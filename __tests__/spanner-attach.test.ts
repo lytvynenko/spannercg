@@ -21,9 +21,6 @@
  * ({ repoId }) — Spanner coordinates live OFF-repo. This suite pins the exact
  * target database via the SPANNERCG_SPANNER_* env pin (explicit
  * single-database mode).
- *
- * Gated exactly like spanner-store.test.ts (local Spanner Omni or Cloud Spanner
- * test instance).
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as fs from 'fs';
@@ -33,22 +30,16 @@ import CodeGraph from '../src/index';
 import { SpannerStore } from '../src/db/spanner-store';
 import { findNearestCodeGraphRoot, isSpannerAttachRoot } from '../src/directory';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
-import { OMNI_ENABLED, OMNI_ENDPOINT, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
+import { WORKER_URL, WRITE_TOKEN, workerGraphConfig } from './helpers/worker-test-env';
 
-const REAL_INSTANCE = process.env.SPANNERCG_SPANNER_TEST_INSTANCE;
-const GCP_PROJECT = process.env.SPANNERCG_SPANNER_TEST_PROJECT;
-const USE_CLOUD = !!REAL_INSTANCE;
-const ENABLED = OMNI_ENABLED || USE_CLOUD;
 const DB_ID = `cg-attach-${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
 const REPO_ID = `acme/attach-${Date.now().toString(36)}`;
 
 /** Env knobs the machine-config model reads — saved, scrubbed, restored so
  *  the dev machine's real config/pins can't leak into resolution. */
 const ENV_KEYS = [
-  'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_PROJECT', 'SPANNERCG_SPANNER_INSTANCE',
-  'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_ENDPOINT',
-  'SPANNERCG_REGISTRY_PROJECT', 'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_DATABASE',
-  'SPANNERCG_REGISTRY_ENDPOINT', 'SPANNERCG_REGISTRY_REPO_ID', 'XDG_CONFIG_HOME', 'APPDATA',
+  'SPANNERCG_URL', 'SPANNERCG_TOKEN', 'SPANNERCG_SPANNER_DATABASE',
+  'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_REGISTRY_REPO_ID', 'XDG_CONFIG_HOME', 'APPDATA',
 ] as const;
 
 const SOURCES: Record<string, string> = {
@@ -79,34 +70,17 @@ function writeFixture(dir: string): void {
   );
 }
 
-function targetConfig() {
-  return USE_CLOUD
-    ? { gcpProjectId: GCP_PROJECT, instance: REAL_INSTANCE!, database: DB_ID }
-    : omniGraphConfig(DB_ID);
-}
-
 function applyLayer1Env(): void {
-  if (USE_CLOUD) {
-    delete process.env.SPANNERCG_SPANNER_BACKEND;
-    delete process.env.SPANNERCG_SPANNER_ENDPOINT;
-    if (GCP_PROJECT) process.env.SPANNERCG_SPANNER_PROJECT = GCP_PROJECT;
-    process.env.SPANNERCG_SPANNER_INSTANCE = REAL_INSTANCE!;
-  } else {
-    delete process.env.SPANNERCG_SPANNER_PROJECT;
-    delete process.env.SPANNERCG_SPANNER_INSTANCE;
-    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
-    process.env.SPANNERCG_SPANNER_ENDPOINT = OMNI_ENDPOINT;
-  }
+  process.env.SPANNERCG_URL = WORKER_URL;
+  process.env.SPANNERCG_TOKEN = WRITE_TOKEN;
 }
 
 function clearLayer1Env(): void {
-  delete process.env.SPANNERCG_SPANNER_BACKEND;
-  delete process.env.SPANNERCG_SPANNER_PROJECT;
-  delete process.env.SPANNERCG_SPANNER_INSTANCE;
-  delete process.env.SPANNERCG_SPANNER_ENDPOINT;
+  delete process.env.SPANNERCG_URL;
+  delete process.env.SPANNERCG_TOKEN;
 }
 
-describe.runIf(ENABLED)('spannercg: local index → push → attach', () => {
+describe('spannercg: local index → push → attach', () => {
   let writerDir: string;
   let attachDir: string;
   let xdgHome: string;
@@ -114,11 +88,7 @@ describe.runIf(ENABLED)('spannercg: local index → push → attach', () => {
   let attached: CodeGraph | null = null;
   const saved: Record<string, string | undefined> = {};
 
-  beforeAll(async (ctx) => {
-    if (!USE_CLOUD) {
-      await requireOrSkipOmni(ctx);
-    }
-
+  beforeAll(async () => {
     // Coordinates live OFF-repo: pin the exact target database via env
     // (single-database mode) and point the machine config at an empty home.
     for (const k of ENV_KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
@@ -140,7 +110,7 @@ describe.runIf(ENABLED)('spannercg: local index → push → attach', () => {
 
   afterAll(async () => {
     try {
-      await SpannerStore.open(targetConfig()).dropDatabase();
+      await SpannerStore.open(workerGraphConfig(DB_ID)).dropDatabase();
     } catch {
       /* best-effort */
     }
@@ -163,7 +133,7 @@ describe.runIf(ENABLED)('spannercg: local index → push → attach', () => {
     expect(res.filesPushed).toBeGreaterThan(0);
     expect(res.filesDeleted).toBe(0);
     const localCount = await writer.getStats();
-    const store = SpannerStore.open(targetConfig());
+    const store = SpannerStore.open(workerGraphConfig(DB_ID));
     const remote = await store.getNodeAndEdgeCount();
     expect(remote.nodes).toBe(localCount.nodeCount);
     expect(remote.edges).toBe(localCount.edgeCount);
@@ -195,7 +165,7 @@ describe.runIf(ENABLED)('spannercg: local index → push → attach', () => {
     try {
       fs.writeFileSync(
         path.join(legacyDir, 'spannercg.json'),
-        JSON.stringify({ spanner: targetConfig() })
+        JSON.stringify({ spanner: workerGraphConfig(DB_ID) })
       );
       __clearAttachCachesForTests();
       expect(isSpannerAttachRoot(legacyDir)).toBe(false);
@@ -268,7 +238,7 @@ export function makePrefix(): string {
     expect(res.filesPushed).toBe(1);
     expect(res.unchanged).toBe(1);
 
-    const store = SpannerStore.open(targetConfig());
+    const store = SpannerStore.open(workerGraphConfig(DB_ID));
     const [remote, local] = await Promise.all([store.getNodeAndEdgeCount(), writer.getStats()]);
     expect(remote.nodes).toBe(local.nodeCount);
     expect(remote.edges).toBe(local.edgeCount);
@@ -284,7 +254,7 @@ export function makePrefix(): string {
   it('uninitializing an attached clone never drops the shared database', async () => {
     const probe = await CodeGraph.openAttached(attachDir);
     probe.uninitialize(); // must be a local no-op + close
-    const store = SpannerStore.open(targetConfig());
+    const store = SpannerStore.open(workerGraphConfig(DB_ID));
     expect((await store.getNodeAndEdgeCount()).nodes).toBeGreaterThan(0);
     await store.close();
   });
