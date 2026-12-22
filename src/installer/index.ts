@@ -125,11 +125,11 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
       try {
         // Generous bound (slow networks / cold npm cache) — but bounded, so a
         // wedged npm can't hang the interactive installer forever (#1139).
-        execSync(`npm install -g ${NPM_SPEC}`, { stdio: 'pipe', windowsHide: true, timeout: 300_000 });
+        execSync(`npm install -g --allow-git=root ${NPM_SPEC}`, { stdio: 'pipe', windowsHide: true, timeout: 300_000 });
         s.stop('Installed spannercg CLI on PATH');
       } catch {
         s.stop('Could not install (permission denied)');
-        clack.log.warn(`Try: sudo npm install -g ${NPM_SPEC}`);
+        clack.log.warn(`Try: sudo npm install -g --allow-git=root ${NPM_SPEC}`);
       }
     } else {
       clack.log.info('Skipped CLI install — agents will not be able to launch the MCP server without it');

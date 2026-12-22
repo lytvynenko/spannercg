@@ -4,6 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
+        "--allow-git=root",
         "github:lytvynenko/spannercg",
         "serve",
         "--mcp"

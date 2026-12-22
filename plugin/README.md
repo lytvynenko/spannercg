@@ -48,7 +48,7 @@ After installing the plugin, ask your agent to **"Set up SpannerCG"** (or invoke
 You can also run setup directly from your terminal (recommended in sandboxed environments like Codex):
 
 ```bash
-npx -y github:lytvynenko/spannercg connect
+npx -y --allow-git=root github:lytvynenko/spannercg connect
 ```
 
 SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no agent restart is required after connecting.

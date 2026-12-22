@@ -32,7 +32,7 @@ They also need a **read token**, from whoever deployed the Worker. **Never ask t
 Give the user this command to run in their own terminal. It asks for the token without showing it:
 
 ```bash
-npx -y github:lytvynenko/spannercg connect
+npx -y --allow-git=root github:lytvynenko/spannercg connect
 ```
 
 If their platform team uses a registry database other than the default `codegraph-registry`, they enter that name when asked.

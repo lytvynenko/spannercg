@@ -58,7 +58,7 @@ Installing the plugin bundles the SpannerCG MCP server, usage skills (`spannercg
   codex plugin add spannercg@spannercg
   ```
 
-After installing, ask your agent to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code) for a guided setup. It has you run `npx -y github:lytvynenko/spannercg connect` once in your own terminal, so the token never enters the chat. SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no agent restart needed.
+After installing, ask your agent to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code) for a guided setup. It has you run `npx -y --allow-git=root github:lytvynenko/spannercg connect` once in your own terminal, so the token never enters the chat. SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no agent restart needed.
 
 > **Avoid duplicate servers:** if you previously configured SpannerCG with `spannercg install`, run `spannercg uninstall` before installing the plugin so the agent doesn't launch two SpannerCG servers.
 

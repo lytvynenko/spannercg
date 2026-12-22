@@ -16,7 +16,7 @@
  *     canonical installer script (single source of truth) so the download /
  *     version-resolution / PATH logic never drifts between first-install and
  *     upgrade.
- *   - **npm** — installed from this repo via `npm i -g github:…`. Upgrading
+ *   - **npm** — installed from this repo via `npm i -g --allow-git=root github:…`. Upgrading
  *     shells out to npm.
  *   - **npx** — ephemeral; nothing to upgrade (next `npx` fetches latest).
  *   - **source** — a git checkout running its own `dist/`; `git pull` + rebuild.
@@ -42,6 +42,7 @@ export const REPO = 'lytvynenko/spannercg';
 export const NPM_PACKAGE = 'spannercg-cloudflare';
 /** Installs come from the repo: the package is not on the npm registry, so its
  *  bare name must never be handed to `npm install`. */
+/** npm 12 fetches from git only when the command allows it: `--allow-git=root`. */
 export const NPM_SPEC = `github:${REPO}`;
 const RAW_BASE = `https://raw.githubusercontent.com/${REPO}/main`;
 export const INSTALL_SH_URL = `${RAW_BASE}/install.sh`;
@@ -382,7 +383,7 @@ export async function runUpgrade(opts: UpgradeOptions, deps: UpgradeDeps): Promi
       break;
     case 'npx':
       deps.log(c.green('npx always runs the latest version on demand — nothing to upgrade.'));
-      deps.log(c.dim(`Force a fresh fetch with: npx ${NPM_SPEC}`));
+      deps.log(c.dim(`Force a fresh fetch with: npx --allow-git=root ${NPM_SPEC}`));
       return 0;
     case 'source':
       deps.warn(`Running from a source checkout at ${method.root}.`);
@@ -643,8 +644,8 @@ function upgradeNpm(
   deps: UpgradeDeps
 ): number {
   const args = method.scope === 'global'
-    ? ['install', '-g', `${NPM_SPEC}#${tag}`]
-    : ['install', `${NPM_SPEC}#${tag}`];
+    ? ['install', '-g', '--allow-git=root', `${NPM_SPEC}#${tag}`]
+    : ['install', '--allow-git=root', `${NPM_SPEC}#${tag}`];
   deps.log(c.dim(`Running: npm ${args.join(' ')}`));
   const inv = npmInvocation(deps.platform, args);
   const code = deps.run(inv.cmd, inv.args, process.env);

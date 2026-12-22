@@ -62,7 +62,7 @@ If your platform team already runs a shared SpannerCG instance, install SpannerC
   codex plugin add spannercg@spannercg
   ```
 
-After installing, open your agent and ask it to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code) for a guided setup. It has you run `npx -y github:lytvynenko/spannercg connect` once in your own terminal, so the token never enters the chat. SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no restart required.
+After installing, open your agent and ask it to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code) for a guided setup. It has you run `npx -y --allow-git=root github:lytvynenko/spannercg connect` once in your own terminal, so the token never enters the chat. SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no restart required.
 
 For Claude Code tool permissions and team-wide automatic repo setup, see [Use SpannerCG with your AI agent](using-spannercg.md#install-as-an-agent-plugin-recommended).
 
@@ -89,8 +89,10 @@ Platform teams onboarding repositories (`setup`, `census`, `index`, `sync`) — 
 2. Install the CLI:
 
    ```bash
-   npm i -g github:lytvynenko/spannercg
+   npm i -g --allow-git=root github:lytvynenko/spannercg
    ```
+
+   npm 12 installs from git only with `--allow-git=root`; it applies to this one package, not to its dependencies.
 
 3. Confirm that it resolves:
 

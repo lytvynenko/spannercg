@@ -26,7 +26,7 @@ if [ "${1:-}" = "--undo" ]; then
   echo "→ unlinking ${PKG}"
   npm unlink -g "${PKG}" >/dev/null 2>&1 || true
   echo "→ reinstalling from GitHub"
-  npm install -g "github:lytvynenko/spannercg"
+  npm install -g --allow-git=root "github:lytvynenko/spannercg"
   echo "done: global spannercg -> $(command -v spannercg)"
   exit 0
 fi

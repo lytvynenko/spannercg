@@ -83,7 +83,7 @@ async function loadCodeGraph(): Promise<typeof import('../index')> {
     console.error(`${red}${getGlyphs().err}${reset} Failed to load SpannerCG modules.`);
     console.error(`\n  Node: ${process.version}  Platform: ${process.platform} ${process.arch}`);
     console.error(`\n  Error: ${msg}`);
-    console.error('\n  Try reinstalling with: npm install -g github:lytvynenko/spannercg\n');
+    console.error('\n  Try reinstalling with: npm install -g --allow-git=root github:lytvynenko/spannercg\n');
     process.exit(1);
   }
 }

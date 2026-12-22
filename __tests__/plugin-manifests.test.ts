@@ -84,7 +84,7 @@ describe('agent plugin manifests and assets (plugin/)', () => {
       const server = getServer(readJson(file));
       expect(server, `${file}: missing mcpServers.spannercg`).toBeDefined();
       expect(server.command, `${file}: command`).toBe('npx');
-      expect(server.args, `${file}: args`).toEqual(['-y', expectedPkgRef, 'serve', '--mcp']);
+      expect(server.args, `${file}: args`).toEqual(['-y', '--allow-git=root', expectedPkgRef, 'serve', '--mcp']);
       if (expectType) {
         expect(server.type, `${file}: type`).toBe(expectType);
       }
