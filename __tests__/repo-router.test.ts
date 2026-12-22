@@ -18,7 +18,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { RepoRouter, resolveRepoName, type RepoInfo } from '../src/mcp/repo-router';
 import { MCPEngine } from '../src/mcp/engine';
-import { globalConfigPath, writeConnectionProfile } from '../src/setup/global-config';
+import { globalConfigPath, writeGlobalConfig } from '../src/setup/global-config';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
 import type { CodeGraph } from '../src/index';
 import type { RegistryRepoRow } from '../src/registry/registry-store';
@@ -108,23 +108,10 @@ function fakeRegistryRow(over: Partial<RegistryRepoRow> = {}): RegistryRepoRow {
   };
 }
 
-describe('RepoRouter handle freshness, single-flight deduplication, and Omni label', () => {
-  it('formats instanceLabel as "omni @ <endpoint>" on Omni and "<instance>" on Cloud', () => {
-    const omniRouter = new RepoRouter({
-      backend: 'omni',
-      instance: 'default',
-      database: 'codegraph-registry',
-      endpoint: 'localhost:15000',
-    });
-    expect(omniRouter.instanceLabel).toBe('omni @ localhost:15000');
-
-    const cloudRouter = new RepoRouter({
-      backend: 'cloud',
-      gcpProjectId: 'my-proj',
-      instance: 'cg-shared',
-      database: 'codegraph-registry',
-    });
-    expect(cloudRouter.instanceLabel).toBe('cg-shared');
+describe('RepoRouter handle freshness, single-flight deduplication, and label', () => {
+  it('labels the instance by the Worker host, never the token', () => {
+    const router = new RepoRouter({ url: 'https://cg.example.workers.dev', token: 'secret' });
+    expect(router.instanceLabel).toBe('cg.example.workers.dev');
   });
 
   it('reuses handle when updatedAt & graphDatabase match, and disposes + reopens when updatedAt or graphDatabase changes', async () => {
@@ -134,7 +121,7 @@ describe('RepoRouter handle freshness, single-flight deduplication, and Omni lab
     const destroyed: number[] = [];
 
     const router = new RepoRouter(
-      { backend: 'omni', instance: 'default', database: 'codegraph-registry', endpoint: 'localhost:15000' },
+      { url: 'https://cg.example', token: 't', database: 'codegraph-registry' },
       {
         resolveFreshnessTtlMs: 0,
         listRepos: async () => {
@@ -200,7 +187,7 @@ describe('RepoRouter handle freshness, single-flight deduplication, and Omni lab
     // 5. Verify default 5_000ms resolveFreshnessTtlMs avoids redundant listRepos() within the 5s window:
     let defaultTtlListCalls = 0;
     const defaultTtlRouter = new RepoRouter(
-      { backend: 'omni', instance: 'default', database: 'codegraph-registry', endpoint: 'localhost:15000' },
+      { url: 'https://cg.example', token: 't', database: 'codegraph-registry' },
       {
         listRepos: async () => {
           defaultTtlListCalls++;
@@ -222,7 +209,7 @@ describe('RepoRouter handle freshness, single-flight deduplication, and Omni lab
   it('deduplicates concurrent open(repo) calls via single-flight promise', async () => {
     let openCalls = 0;
     const router = new RepoRouter(
-      { backend: 'omni', instance: 'default', database: 'codegraph-registry', endpoint: 'localhost:15000' },
+      { url: 'https://cg.example', token: 't', database: 'codegraph-registry' },
       {
         openGraph: async () => {
           openCalls++;
@@ -248,39 +235,20 @@ describe('RepoRouter handle freshness, single-flight deduplication, and Omni lab
     router.closeAll();
   });
 
-  it('on refresh failure with warm listCache, throws RegistryUnavailableError on Omni but serves stale cache on Cloud (R2-2b)', async () => {
-    const row = fakeRegistryRow();
+  it('on refresh failure with a warm listCache, serves the stale list', async () => {
     let shouldFail = false;
-
-    const omniRouter = new RepoRouter(
-      { backend: 'omni', instance: 'default', database: 'codegraph-registry', endpoint: 'localhost:15000' },
+    const router = new RepoRouter(
+      { url: 'https://cg.example', token: 't', database: 'codegraph-registry' },
       {
         listRepos: async () => {
-          if (shouldFail) throw new Error('ECONNREFUSED localhost:15000');
-          return [row];
+          if (shouldFail) throw new Error('transient blip');
+          return [fakeRegistryRow()];
         },
       }
     );
-    const cloudRouter = new RepoRouter(
-      { backend: 'cloud', gcpProjectId: 'p', instance: 'cg-shared', database: 'codegraph-registry' },
-      {
-        listRepos: async () => {
-          if (shouldFail) throw new Error('14 UNAVAILABLE: transient blip');
-          return [row];
-        },
-      }
-    );
-
-    // Warm both caches:
-    expect(await omniRouter.listRepos()).toHaveLength(1);
-    expect(await cloudRouter.listRepos()).toHaveLength(1);
-
-    // Force refresh while backend fails:
+    expect(await router.listRepos()).toHaveLength(1);
     shouldFail = true;
-    await expect(omniRouter.listRepos(true)).rejects.toThrow(/omni @ localhost:15000/);
-    const staleCloud = await cloudRouter.listRepos(true);
-    expect(staleCloud).toHaveLength(1);
-    expect(staleCloud[0]?.repoId).toBe('acme/service-a');
+    expect((await router.listRepos(true)).map((x) => x.repoId)).toEqual(['acme/service-a']);
   });
 });
 
@@ -297,11 +265,8 @@ describe('MCPEngine config.json mtimeMs hot-reload', () => {
     const warmSpy = vi.spyOn(RepoRouter.prototype, 'warm').mockImplementation(() => {});
     const engine = new MCPEngine({ watch: false, queryPool: false });
     try {
-      // 1. Initial Cloud config:
-      writeConnectionProfile(
-        { backend: 'cloud', project: 'acme-prod', instance: 'cg-cloud-1' },
-        { registryDatabase: 'codegraph-registry' }
-      );
+      // 1. Initial config:
+      writeGlobalConfig({ url: 'https://one.example', token: 't1', registryDatabase: 'codegraph-registry' });
       __clearAttachCachesForTests();
       await engine.ensureInitialized(emptyWorkspace);
 
@@ -320,28 +285,25 @@ describe('MCPEngine config.json mtimeMs hot-reload', () => {
       const handler = engine.getToolHandler() as unknown as { repoRouter: RepoRouter | null };
       const firstRouter = handler.repoRouter;
       expect(firstRouter).not.toBeNull();
-      expect(firstRouter!.instanceLabel).toBe('cg-cloud-1');
+      expect(firstRouter!.instanceLabel).toBe('one.example');
 
       // 2. Calling getToolHandler() when mtimeMs is unchanged keeps the exact same RepoRouter and attached CodeGraph:
       expect((engine.getToolHandler() as unknown as { repoRouter: RepoRouter | null }).repoRouter).toBe(firstRouter);
       expect(engine.hasDefaultCodeGraph()).toBe(true);
       expect(attachedClosed).toBe(0);
 
-      // 3. Rewrite config.json to switch to local Spanner Omni and bump mtime:
-      writeConnectionProfile(
-        { backend: 'omni', endpoint: '127.0.0.1:15000', project: 'default', instance: 'default' },
-        { registryDatabase: 'codegraph-registry' }
-      );
+      // 3. Rewrite config.json to point at another Worker and bump mtime:
+      writeGlobalConfig({ url: 'https://two.example', token: 't2' });
       const cfgFile = globalConfigPath();
       const future = new Date(Date.now() + 5000);
       fs.utimesSync(cfgFile, future, future);
       __clearAttachCachesForTests();
 
-      // 4. Next getToolHandler() detects the mtimeMs change, closes & clears the attached CodeGraph, and re-binds RepoRouter to Omni:
+      // 4. Next getToolHandler() detects the mtimeMs change, closes & clears the attached CodeGraph, and re-binds RepoRouter to it:
       const secondRouter = (engine.getToolHandler() as unknown as { repoRouter: RepoRouter | null }).repoRouter;
       expect(secondRouter).not.toBeNull();
       expect(secondRouter).not.toBe(firstRouter);
-      expect(secondRouter!.instanceLabel).toBe('omni @ 127.0.0.1:15000');
+      expect(secondRouter!.instanceLabel).toBe('two.example');
       expect(attachedClosed).toBe(1);
       expect(engine.hasDefaultCodeGraph()).toBe(false);
     } finally {

@@ -77,7 +77,7 @@ function sample(over: Partial<GraphSample> = {}): GraphSample {
 
 function sources(over: Partial<PortalSources> = {}): PortalSources {
   return {
-    instance: { project: 'acme-prod', instance: 'cg-omni', registryDatabase: 'codegraph-registry' },
+    instance: { label: 'cg.acme.workers.dev', registryDatabase: 'codegraph-registry' },
     nowMs: NOW,
     listRepos: async () => [repoRow(), repoRow({ repo_id: 'acme/valkey', graph_database: 'cg-valkey', languages: ['c'] })],
     listRecentJobs: async () => [job()],
@@ -91,7 +91,7 @@ describe('renderInstanceStatus', () => {
   it('lists every repo with its vitals, plus instance totals', async () => {
     const data = await buildPortalData(sources());
     const out = renderInstanceStatus(data);
-    expect(out).toContain('Instance:  cg-omni   (project acme-prod)');
+    expect(out).toContain('Instance:  cg.acme.workers.dev');
     expect(out).toContain('Catalog:   codegraph-registry');
     expect(out).not.toContain('Registry:'); // internal vocabulary, not user-facing
     // Both repos as table rows with counts.
@@ -171,9 +171,7 @@ describe('renderRepoDetail', () => {
     if (!m.ok) return;
     const out = renderRepoDetail(m.repo, data);
     expect(out).toContain('acme/app');
-    // The full Spanner address, together (maintainer requirement).
-    expect(out).toContain('GCP project:      acme-prod');
-    expect(out).toContain('Spanner instance: cg-omni');
+    expect(out).toContain('cg.acme.workers.dev');
     expect(out).toContain('Graph database:   cg-acme-app');
     expect(out).toContain('Files:   200');
     expect(out).toContain('Nodes:   1,000');
@@ -197,36 +195,5 @@ describe('instanceStatusJson', () => {
     expect(j.instance.totalNodes).toBe(2000);
     expect(j.repos.map((r) => r.repoId).sort()).toEqual(['acme/app', 'acme/valkey']);
     expect(j.repos[0]!.graphDatabase).toBeTruthy();
-  });
-
-  it('formats local Spanner Omni as "omni @ <endpoint>" without synthetic project/instance labels', async () => {
-    const data = await buildPortalData(
-      sources({
-        instance: {
-          backend: 'omni',
-          endpoint: 'localhost:15000',
-          project: null,
-          instance: 'default',
-          registryDatabase: 'codegraph-registry',
-        },
-      })
-    );
-
-    const overview = renderInstanceStatus(data);
-    expect(overview).toContain('Instance:  omni @ localhost:15000');
-    expect(overview).not.toContain('project ');
-    expect(overview).not.toContain('Instance:  default');
-
-    const detail = renderRepoDetail(data.repos[0]!, data);
-    expect(detail).toContain('Spanner instance: omni @ localhost:15000');
-    expect(detail).not.toContain('GCP project:');
-
-    const json = instanceStatusJson(data, '9.9.9') as {
-      instance: { backend?: string; endpoint?: string; project: string | null; instance: string };
-    };
-    expect(json.instance.backend).toBe('omni');
-    expect(json.instance.endpoint).toBe('localhost:15000');
-    expect(json.instance.project).toBeNull();
-    expect(json.instance.instance).toBe('default');
   });
 });

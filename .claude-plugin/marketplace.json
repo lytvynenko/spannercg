@@ -4,19 +4,19 @@
     "name": "The SpannerCG Authors"
   },
   "metadata": {
-    "description": "Shared code intelligence and knowledge graph served from Google Cloud Spanner."
+    "description": "Shared code intelligence and knowledge graph served from Cloudflare."
   },
   "plugins": [
     {
       "name": "spannercg",
       "source": "./plugin",
-      "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
+      "description": "Shared code graph on Cloudflare: verbatim source, call paths, and blast radius in one call.",
       "category": "development",
-      "homepage": "https://github.com/cloudspannerecosystem/spannercg#readme",
-      "repository": "https://github.com/cloudspannerecosystem/spannercg",
+      "homepage": "https://github.com/lytvynenko/spannercg#readme",
+      "repository": "https://github.com/lytvynenko/spannercg",
       "license": "MIT",
       "keywords": [
-        "spanner",
+        "cloudflare",
         "code-graph",
         "code-intelligence",
         "mcp"

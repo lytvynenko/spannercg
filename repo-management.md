@@ -20,9 +20,8 @@ If you haven't created an instance or indexed your first repo yet, complete the 
 
 ## Prerequisites
 
-- You completed the [quick start](README.md#get-started): the shared instance exists, and this machine is configured through `spannercg setup`.
-- You are signed in to Google Cloud: `gcloud auth application-default login`.
-- Your account has the `roles/spanner.databaseUser` role on the instance. Creating new databases also requires `roles/spanner.databaseAdmin`.
+- You completed the [quick start](README.md#get-started): the Worker is deployed, and this machine is configured through `spannercg setup`.
+- That configuration holds the write token.
 
 ## Key terms
 
@@ -30,11 +29,11 @@ These terms appear throughout the command output:
 
 | Term | Meaning |
 |---|---|
-| Shared instance | The one Spanner instance that serves your whole team. |
-| Machine config | The connection settings that `spannercg setup` or `spannercg connect` saves on each machine. This is the only place cloud coordinates (project, instance, catalog database) live. Every command reads them from here, or from `SPANNERCG_*` environment variables in CI. |
-| Graph database | Each indexed repo gets one database on the instance. The name is `cg-` plus the repo ID: repo `acme/payments-service` gets database `cg-acme-payments-service`. |
+| Shared instance | The one Cloudflare Worker that serves your whole team. |
+| Machine config | The connection settings that `spannercg setup` or `spannercg connect` saves on each machine. This is the only place the Worker URL, the token and the catalog database name live, and only you can read the file. Every command reads them from here, or from `SPANNERCG_*` environment variables in CI. |
+| Graph database | Each indexed repo gets one database (a Durable Object) on the instance. The name is `cg-` plus the repo ID: repo `acme/payments-service` gets database `cg-acme-payments-service`. |
 | Catalog | One small database on the instance that lists every indexed repo and where its graph database lives. `spannercg status` and `spannercg repos` read it. Some command output calls its records the registry. |
-| `spannercg.json` | A small file committed in each repo. It carries only the repo's identity (`repoId`) and your exclude patterns — never a project, instance, or database name. |
+| `spannercg.json` | A small file committed in each repo. It carries only the repo's identity (`repoId`) and your exclude patterns — never a URL, token, or database name. |
 
 ## Onboard repos
 
@@ -62,7 +61,7 @@ To onboard a repo, run the following commands from its checkout:
 
 Repeat these steps for each repo. All repos share the one instance, and engineers can query any of them by name.
 
-**Note:** The repo ID defaults to the repo's git origin name, such as `acme/payments-service`, or to the folder name when there is no origin. `index` confirms it once and writes it to `spannercg.json`. Cloud coordinates are never written to the repo; every command reads them from the machine config.
+**Note:** The repo ID defaults to the repo's git origin name, such as `acme/payments-service`, or to the folder name when there is no origin. `index` confirms it once and writes it to `spannercg.json`. The URL and token are never written to the repo; every command reads them from the machine config.
 
 **Note:** `spannercg index` works without `--scip`, but symbol references then resolve by best-effort name matching instead of compiler-verified data. Answer quality may vary. For the full output of each onboarding command, see the [quick start](README.md#get-started).
 
@@ -103,8 +102,8 @@ The output is similar to the following:
 ```
 SpannerCG Status — shared instance
 
-Instance:  spanner-code-knowledge   (project acme-prod)
-Catalog:   spannercg-reg
+Instance:  spannercg.example.workers.dev
+Catalog:   codegraph-registry
 Repos:     3   (3 healthy)
 Totals:    32,881 nodes · 107,640 edges · 2,533 files
 
@@ -154,8 +153,7 @@ Built:             2h ago   (commit 6787b7c5)
 Indexed with:      v0.1.2
 
 Location:
-  GCP project:      acme-prod
-  Spanner instance: spanner-code-knowledge
+  Instance:         spannercg.example.workers.dev
   Graph database:   cg-acme-payments-service
 
 Scale:
@@ -221,7 +219,7 @@ Most teams run sync as a CI job on every merge to the main branch, so the graph 
 spannercg sync --scip SCIP_FILE
 ```
 
-First-time onboarding works from CI the same way: run `spannercg census --yes` to apply the recommended excludes without prompts, then `spannercg index --scip SCIP_FILE`. The runner needs no machine config: set the `SPANNERCG_SPANNER_*` and `SPANNERCG_REGISTRY_*` environment variables to point the job at the instance (env-pinned runs with no `.spannercg/` automatically run with `--no-local-state`, and you can pass `--no-local-state` explicitly on any configured machine to avoid leaving `.spannercg/` in the repo). See the [command reference](#command-reference).
+First-time onboarding works from CI the same way: run `spannercg census --yes` to apply the recommended excludes without prompts, then `spannercg index --scip SCIP_FILE`. The runner needs no machine config: set `SPANNERCG_URL`, and `SPANNERCG_TOKEN` to the write token from your CI secret store (runs configured this way with no `.spannercg/` automatically run with `--no-local-state`, and you can pass `--no-local-state` explicitly on any configured machine to avoid leaving `.spannercg/` in the repo). See the [command reference](#command-reference).
 
 ## Drop a repo
 
@@ -270,8 +268,6 @@ The command shows what it will delete and asks you to type the repo ID to confir
 └  Re-index anytime:  spannercg index
 ```
 
-**Note on local Spanner Omni:** Because Spanner Omni executes `DropDatabase` lazily in the background, `spannercg drop-repo` on a local Omni instance verifies that the database has 0 nodes and a `null` writer epoch, and keeps the verified-empty database shell (`graph: verified clean (<db> — empty database shell kept for re-index on Omni)`) so an immediate `spannercg index` on the same repo can re-index cleanly without racing a background drop.
-
 ## Drop a repo and add it back
 
 Dropping and re-indexing rebuilds a repo's graph from scratch. Use it when syncing isn't enough:
@@ -309,7 +305,7 @@ To pick up new commits, use `spannercg sync` instead. It's faster, and readers n
    The output is similar to the following:
 
    ```
-   ℹ Backend: instance spanner-code-knowledge · repo "acme/payments-service"   (machine config from setup)
+   ℹ Backend: spannercg.example.workers.dev · repo "acme/payments-service"   (machine config from setup)
    ℹ Corpus: excludes from spannercg.json (**/__fixtures__/)
    ┌  Building codebase knowledge
    │
@@ -328,25 +324,21 @@ The repo comes back with the same repo ID and database name, and `spannercg.json
 
 ## Troubleshoot repo management
 
-### `No Google Cloud credentials found`
+### `… rejected the token`
 
-Sign in, then rerun the command:
+The token is incomplete or has been replaced. Get the current one and run `spannercg setup --reconfigure`. In CI, update `SPANNERCG_TOKEN`.
 
-```bash
-gcloud auth application-default login
-```
+### `… accepted the token for reading only`
 
-### `Your Google Cloud sign-in has expired and needs re-authentication`
+You are using the read token for something that changes data. Indexing, syncing and dropping need the write token.
 
-Run the same sign-in command. Some organizations require this on a fixed schedule.
+### `… has no registry database "…" yet`
 
-### `This account cannot access Spanner instance …`
+`spannercg setup` has not run against this Worker, or this machine is configured with another registry name.
 
-Your account is missing a role on the instance. Ask a Google Cloud admin for `roles/spanner.databaseUser`. The machine that creates databases needs `roles/spanner.databaseAdmin`.
+### Indexing stops with a storage or daily limit error
 
-### `Spanner instance "…" was not found`
-
-The instance ID or project ID is wrong. Check both against what `setup` created. If you omit a project ID, the client uses your default gcloud project, which might not be where the instance lives.
+The Free plan's daily row limit is used up, or the repo's graph is larger than the plan allows. See [Cost and limits](README.md#cost-and-limits).
 
 ### `"REPO_ID" already has remote codebase knowledge`
 
@@ -374,11 +366,11 @@ spannercg unlock
 
 ### `No shared instance is configured on this machine`
 
-This machine never ran `spannercg setup`. Run it once. If the machine is already configured, `setup` confirms the settings instead of asking again. In CI, set `SPANNERCG_SPANNER_INSTANCE` (and `SPANNERCG_SPANNER_PROJECT` for Cloud Spanner, or `SPANNERCG_SPANNER_BACKEND=omni` for local Spanner Omni) instead.
+This machine never ran `spannercg setup`. Run it once. If the machine is already configured, `setup` confirms the settings instead of asking again. In CI, set `SPANNERCG_URL` and `SPANNERCG_TOKEN` instead.
 
-### `Could not reach the shared instance`
+### `Could not reach …`
 
-A network or VPN problem sits between you and Spanner (or for local Spanner Omni, the local `spannercg-omni` Docker container is stopped). Check connectivity (`docker ps` for local Omni), then rerun the command. The error names the specific fix when the cause is an expired sign-in or stopped local container.
+The URL is wrong, or a network or VPN problem sits between you and Cloudflare. The error names the cause.
 
 ### A repo is missing from the `status` table
 
@@ -388,17 +380,17 @@ It was never indexed, or it was dropped. Change to its checkout and follow [Onbo
 
 | Option | Commands | Purpose |
 |---|---|---|
-| `--backend <cloud\|omni>`, `--endpoint <host:port>`, `--project <id>`, `--instance <id>`, `--registry-db <name>`, `--provision` | `setup`, `connect` | Non-interactive setup and connection flags for Cloud Spanner or local Spanner Omni. |
+| `--url URL`, `--registry-db NAME`, `--reconfigure` | `setup`, `connect` | Which Worker and catalog to use. The token is asked for, or read from `SPANNERCG_TOKEN`. |
 | `--yes` | `census`, `drop-repo` | Accept the recommended answer without prompts, for CI. |
 | `--scip PATH` | `index`, `sync` | Apply a CI-built SCIP artifact. Repeat once per compiler toolchain, or pass a directory that holds all the artifacts. |
 | `--verbose` | `index`, `sync` | Per-stage timing breakdown, for diagnosing a slow run. |
 | `--no-scip-guard` | `index`, `sync` | Publish without SCIP over a graph that has compiler-verified coverage (one-run override). |
-| `--no-local-state` | `index`, `sync` | Index or sync using a temporary scratch workspace in `$TMPDIR` (deleted on exit) without creating or persisting `.spannercg/` in the repo; requires a Spanner backend. Enabled automatically for env-pinned CI writers (`SPANNERCG_SPANNER_*`) with no local `.spannercg/`. |
+| `--no-local-state` | `index`, `sync` | Index or sync using a temporary scratch workspace in `$TMPDIR` (deleted on exit) without creating or persisting `.spannercg/` in the repo; requires a configured Worker. Enabled automatically for CI writers configured through the environment with no local `.spannercg/`. |
 | `--json` | `status`, `repos` | Machine-readable output. |
 | `--repo NAME` | `status` | One repo's details, no checkout needed. |
 | `--port N`, `--html [FILE]` | `status` | Dashboard port; one-time HTML snapshot. |
-| `SPANNERCG_SPANNER_BACKEND`, `SPANNERCG_SPANNER_ENDPOINT`, `SPANNERCG_SPANNER_PROJECT`, `SPANNERCG_SPANNER_INSTANCE` | environment | Layer 1 connection profile for CI or scripts (`cloud` or `omni`; setting any Layer 1 variable overrides `~/.config/spannercg/config.json` completely). |
-| `SPANNERCG_SPANNER_DATABASE`, `SPANNERCG_REGISTRY_DATABASE`, `SPANNERCG_REGISTRY_REPO_ID` | environment | Layer 2 per-run target selectors (graph database, catalog database, and repo ID), applied atop either the env profile or `~/.config/spannercg/config.json`. |
+| `SPANNERCG_URL`, `SPANNERCG_TOKEN` | environment | The Worker and token, for CI or scripts. Set both or neither; together they replace the machine config's URL and token. |
+| `SPANNERCG_SPANNER_DATABASE`, `SPANNERCG_REGISTRY_DATABASE`, `SPANNERCG_REGISTRY_REPO_ID` | environment | Per-run target selectors (graph database, catalog database, and repo ID), applied atop either the env profile or `~/.config/spannercg/config.json`. |
 
 ## What's next
 

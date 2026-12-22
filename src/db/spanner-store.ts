@@ -7,33 +7,25 @@
  */
 
 /**
- * Cloud Spanner implementation of the async `GraphStore` driver interface —
- * the READ path (phase 2 of docs/design/spanner-backend.md).
+ * The shared-graph implementation of the async `GraphStore` driver interface:
+ * one repository graph in one SQLite database behind the SpannerCG Worker.
  *
  * Design constraints this file answers to:
- * - Spanner is a network database: every query is a round trip, so the
- *   traversal-facing methods are the batched ones (`getNodesByIds`,
- *   `getEdgesForNodes`) and callers are expected to use them per BFS level,
- *   never per node.
+ * - Every query is a network round trip, so the traversal-facing methods are
+ *   the batched ones (`getNodesByIds`, `getEdgesForNodes`) and callers are
+ *   expected to use them per BFS level, never per node.
  * - Ordering contract: `getEdgesForNodes` returns each direction ordered
- *   `(node, kind, …)` — the same kind-first order the SQLite composite
+ *   `(node, kind, …)` — the same kind-first order the local SQLite composite
  *   indexes produce. Traversal dedups parallel edges by "first edge per node
  *   wins", so kind order is behavior, not cosmetics (a synthesized
  *   `calls`/heuristic edge must win over a plain `references` edge).
  *   Within `(node, kind)` the tiebreak is the PK (target, line, col) rather
- *   than SQLite's insertion rowid — deterministic, and no consumer depends
- *   on within-kind order.
- * - The schema (schema.spanner.sql) stores edges INTERLEAVED in their source
- *   node with the parent-key column named `id`; every edge SELECT aliases
- *   `id AS source` so the row shape the mappers see matches SQLite's.
- * - Full-text search is ported in phase 4. Until then `searchNodes` is an
- *   honest LIKE-based interim (exact > prefix > substring), which is enough
- *   for the exact/prefix probes the read-path parity tests exercise — NOT
- *   bm25 parity.
- *
- * The @google-cloud/spanner client is lazy-required so simply importing this
- * module (e.g. from the driver barrel) never loads grpc; constructing a
- * store without the dependency installed fails with an actionable message.
+ *   than insertion rowid — deterministic, and no consumer depends on
+ *   within-kind order.
+ * - `edges.id` is the source node's id; every edge SELECT aliases
+ *   `id AS source` so the row shape the mappers see matches the local one.
+ * - Search is answered by {@link SearchShim}, a local FTS5 index over the
+ *   graph's nodes. The SQL search below serves only when that is unavailable.
  */
 
 import * as fs from 'fs';
@@ -57,7 +49,6 @@ import {
   resolveByteBudget,
   withByteMeter,
   SPANNER_REQUEST_HARD_LIMIT,
-  isRetryableSpannerError,
   jitteredBackoffMs,
   runBatchWriteChunkWithRetry,
   type GroupTargetMeta,
@@ -91,57 +82,17 @@ export function clampIndexedString(s: string, maxBytes = 2000): string {
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
 import { parseQuery, boundedEditDistance } from '../search/query-parser';
-import {
-  toConnectionProfile,
-  type SpannerBackendKind,
-  type SpannerConnectionProfile,
-} from './connection-profile';
-import {
-  createSpannerClient,
-  ensureProfileHealthy,
-  loadSpannerClient,
-  loadSpannerModule,
-  recordProfileRpcError,
-  withOmniHealthWatch,
-  type SpannerClient,
-  type SpannerDatabase,
-  type SpannerDatabaseAdminClient,
-  type SpannerInstance,
-  type SpannerModule,
-  type SpannerMutationGroup,
-  type SpannerRwTransaction,
-} from './spanner-client';
+import type { SpannerConnectionProfile } from './connection-profile';
+import { SpannerDatabase, SpannerMutationGroup } from './spanner-client';
 
-export {
-  createSpannerClient,
-  loadSpannerClient,
-  loadSpannerModule,
-  type SpannerClient,
-  type SpannerDatabase,
-  type SpannerDatabaseAdminClient,
-  type SpannerInstance,
-  type SpannerModule,
-  type SpannerMutationGroup,
-  type SpannerRwTransaction,
-};
-
-/** Connection coordinates for one project database. */
-export interface SpannerStoreOptions {
-  /** Backend kind ('cloud' for Google Cloud Spanner, or 'omni' for local Spanner Omni). */
-  backend: SpannerBackendKind;
-  /** GCP project id. Falls back to the client's ADC default when omitted. */
-  gcpProjectId?: string;
-  /** Spanner instance id, e.g. `spannercg-spanner` or `default`. */
-  instance: string;
+/** Coordinates of one project database. */
+export interface SpannerStoreOptions extends SpannerConnectionProfile {
   /** Database id, e.g. `cg-myrepo-1a2b3c4d`. */
   database: string;
-  /** Local Spanner Omni endpoint (`host:port` on loopback, e.g. `localhost:15000`).
-   *  Connects PLAINTEXT with no credentials — local loopback only. */
-  endpoint?: string;
 }
 
 /**
- * The Spanner DDL statements for a SpannerCG project database, read from
+ * The DDL statements for a SpannerCG project database, read from
  * schema.spanner.sql (which copy-assets ships next to this file in dist/).
  * Statements are `;`-separated with `--` line comments stripped.
  */
@@ -158,7 +109,7 @@ export function getSpannerSchemaDDL(): string[] {
     .filter((s) => s.length > 0);
 }
 
-/** Row shapes coming back from Spanner (json: true). */
+/** Row shapes coming back from the Worker. */
 interface SpannerNodeRow {
   id: string;
   kind: string;
@@ -173,10 +124,10 @@ interface SpannerNodeRow {
   docstring: string | null;
   signature: string | null;
   visibility: string | null;
-  is_exported: boolean | null;
-  is_async: boolean | null;
-  is_static: boolean | null;
-  is_abstract: boolean | null;
+  is_exported: number | null;
+  is_async: number | null;
+  is_static: number | null;
+  is_abstract: number | null;
   decorators: string | null;
   type_parameters: string | null;
   return_type: string | null;
@@ -213,12 +164,7 @@ function safeJsonParse<T>(text: string, fallback: T): T {
   }
 }
 
-/**
- * Inline an integer into SQL. LIMIT/OFFSET require INT64, but the client
- * sends plain JS numbers as FLOAT64 params — inlining sidesteps the type
- * mismatch. Only ever used for internal numeric knobs (limits, offsets),
- * never user strings; Math.trunc + Number guard keeps it injection-proof.
- */
+/** Inline an internal numeric knob (limit, offset) into SQL. Never user strings. */
 function intLit(n: number): string {
   if (!Number.isFinite(n)) throw new Error(`non-finite SQL integer: ${n}`);
   return String(Math.trunc(n));
@@ -239,10 +185,10 @@ function rowToNode(row: SpannerNodeRow): Node {
     docstring: row.docstring ?? undefined,
     signature: row.signature ?? undefined,
     visibility: row.visibility as Node['visibility'], // null passes through — matches SQLite's mapper
-    isExported: row.is_exported === true,
-    isAsync: row.is_async === true,
-    isStatic: row.is_static === true,
-    isAbstract: row.is_abstract === true,
+    isExported: row.is_exported === 1,
+    isAsync: row.is_async === 1,
+    isStatic: row.is_static === 1,
+    isAbstract: row.is_abstract === 1,
     decorators: row.decorators ? safeJsonParse(row.decorators, undefined) : undefined,
     typeParameters: row.type_parameters ? safeJsonParse(row.type_parameters, undefined) : undefined,
     returnType: row.return_type ?? undefined,
@@ -277,16 +223,14 @@ function rowToFileRecord(row: SpannerFileRow): FileRecord {
   };
 }
 
-/** Every non-generated, non-tokenlist column of `nodes` — explicit because
- *  `SELECT *` would also return the stored generated column `name_lower`
- *  (harmless) but keeping the projection pinned makes row shapes stable. */
+/** Every column of `nodes` but the derived `name_lower`. */
 const NODE_COLS =
   'id, kind, name, qualified_name, file_path, language, start_line, end_line, ' +
   'start_column, end_column, docstring, signature, visibility, is_exported, ' +
   'is_async, is_static, is_abstract, decorators, type_parameters, return_type, ' +
   'file_seq, updated_at';
 
-/** Edge projection: the interleave parent-key column `id` IS the source. */
+/** Edge projection: `id` IS the source. */
 const EDGE_COLS = 'id AS source, target, kind, line, col, provenance, metadata';
 
 export class SpannerStore implements GraphStore {
@@ -351,15 +295,15 @@ export class SpannerStore implements GraphStore {
         shim.setProjectNameTokens(this.projectNameTokens);
         return shim;
       } catch (e) {
-        // No FTS5 in this runtime, or the fetch failed — the Spanner SEARCH
-        // path still answers every query, just without exact-parity ranking.
+        // No FTS5 in this runtime, or the fetch failed — the SQL search
+        // still answers every query, just without exact-parity ranking.
         // LOUD on purpose: at large-graph scale the fallback is drastically
         // slower and ranks differently, so a silent downgrade reads as
         // "spannercg is broken" (measured: it turned sub-second explores
         // into multi-minute ones before anyone knew why).
         console.error(
           '[SpannerCG] Search-index build FAILED — falling back to server-side approximate search ' +
-          '(slower on small instances; ranking may differ from local indexes). Reason: ' +
+          '(slower; ranking may differ from local indexes). Reason: ' +
           (e instanceof Error ? e.message : String(e))
         );
         return null;
@@ -404,138 +348,31 @@ export class SpannerStore implements GraphStore {
     return this.projectNameTokens;
   }
 
-  private constructor(
-    private readonly mod: SpannerModule,
-    private readonly client: SpannerClient,
-    private readonly db: SpannerDatabase,
-    private readonly profile: SpannerConnectionProfile
-  ) {}
-
-  private async ensureReady(): Promise<void> {
-    await ensureProfileHealthy(this.profile);
-  }
-
-  private onRpcError(err: unknown): void {
-    recordProfileRpcError(this.profile, err);
-  }
+  private constructor(private readonly db: SpannerDatabase) {}
 
   /** Open a store on an EXISTING project database. */
   static open(opts: SpannerStoreOptions): SpannerStore {
-    const mod = loadSpannerModule();
-    const profile = toConnectionProfile(opts);
-    const client = createSpannerClient(profile, { mod });
-    const db = client.instance(profile.instance).database(opts.database);
-    return new SpannerStore(mod, client, db, profile);
+    return new SpannerStore(new SpannerDatabase(opts, opts.database));
   }
 
-  /**
-   * Create the project database (with the SpannerCG schema) and open a store
-   * on it. Slow — Spanner DDL is an async long-running operation (seconds to
-   * minutes); `spannercg init --backend spanner` owns the UX for that.
-   */
+  /** Create the project database (with the SpannerCG schema) and open a store on it. */
   static async create(opts: SpannerStoreOptions): Promise<SpannerStore> {
-    const mod = loadSpannerModule();
-    const profile = toConnectionProfile(opts);
-    const client = createSpannerClient(profile, { mod });
-    const db = client.instance(profile.instance).database(opts.database);
-    await ensureProfileHealthy(profile);
-    // Validated: both Google Cloud Spanner and Spanner Omni accept the full
-    // schema including TOKENLIST columns and search index in a single DDL.
-    try {
-      const [, operation] = await db.create({ schema: getSpannerSchemaDDL() });
-      await operation.promise();
-    } catch (err) {
-      recordProfileRpcError(profile, err);
-      throw err;
-    }
-    return new SpannerStore(mod, client, db, profile);
+    const store = SpannerStore.open(opts);
+    await store.db.create(getSpannerSchemaDDL());
+    return store;
   }
 
-  /** Drop the underlying database. The Spanner analog of `removeDatabaseFiles`. */
+  /** Drop the underlying database. The remote analog of `removeDatabaseFiles`. */
   async dropDatabase(): Promise<void> {
-    await this.ensureReady();
-    try {
-      await this.db.delete();
-    } catch (err) {
-      this.onRpcError(err);
-      throw err;
-    }
-  }
-
-  /**
-   * Pre-split a table so a bulk load parallelizes from the first write. A
-   * freshly created table is a single split — every write lands on one
-   * server until load-based splitting reacts (minutes into a big load).
-   * Keys are full or prefix PRIMARY KEY values, ascending. The caller must
-   * treat failure as advisory: local Spanner Omni may not
-   * implement AddSplitPoints, and a missing split point costs only warm-up
-   * time. Split points expire on the server after the documented default
-   * (currently 10 days) — long past any load. Returns the number added.
-   */
-  async addSplitPoints(table: string, keys: string[][]): Promise<number> {
-    const points = keys.filter((k) => k.length > 0);
-    if (points.length === 0) return 0;
-    await this.ensureReady();
-    const admin = this.client.getDatabaseAdminClient?.();
-    const database = this.db.formattedName_;
-    if (!admin || !database) {
-      throw new Error('AddSplitPoints is unavailable on this client/endpoint');
-    }
-    // One SplitPoints entry per boundary — the server rejects multiple keys
-    // in one entry ("has N keys in request while allowed are 1"; verified
-    // live 2026-08-14 despite the proto's `repeated Key keys`). Split-point
-    // processing is quota'd PER MINUTE, scaled to instance size (a 100-PU
-    // instance allows 1/min). On quota: shrink to single-point requests,
-    // then pace by the minute window, bounded by a deadline — partial
-    // pre-splitting is still a win, and the caller treats this as advisory.
-    const deadline =
-      Date.now() + Math.max(0, Number(process.env.SPANNERCG_SPLIT_MAX_WAIT_MS ?? 360_000));
-    const isSplitQuota = (e: unknown): boolean =>
-      (e as { code?: number }).code === 8 && /split point/i.test((e as Error).message ?? '');
-    let added = 0;
-    let queue = points;
-    let batch = Math.min(queue.length, 100);
-    while (queue.length > 0) {
-      const chunk = queue.slice(0, batch);
-      try {
-        await admin.addSplitPoints({
-          database,
-          splitPoints: chunk.map((parts) => ({
-            table,
-            keys: [{ keyParts: { values: parts.map((v) => ({ stringValue: v })) } }],
-          })),
-        });
-        added += chunk.length;
-        queue = queue.slice(chunk.length);
-        batch = Math.min(queue.length, 100);
-      } catch (e) {
-        this.onRpcError(e);
-        if (!isSplitQuota(e) || Date.now() >= deadline) {
-          if (added > 0) return added; // partial pre-split still helps
-          throw e;
-        }
-        if (batch > 1) {
-          batch = 1; // quota counts points, not requests — shrink first
-        } else {
-          await new Promise((r) => setTimeout(r, 61_000)); // next minute window
-        }
-      }
-    }
-    return added;
+    await this.db.delete();
   }
 
   async close(): Promise<void> {
-    await this.db.close();
-    this.client.close();
+    this.dropSearchShim();
   }
 
-  /** Per-RPC deadline (ms). Without one, a wedged gRPC stream waits FOREVER —
-   *  measured: two runaway graph-query legs parked an explore for 45+ minutes
-   *  at 0% CPU, and a dropped idle channel turned the same hang into a silent
-   *  process exit. Every read goes through here, so every read is bounded. */
+  /** Longest wait for the next piece of an answer (ms), so no read hangs. */
   private static readonly RPC_TIMEOUT_MS = Number(process.env.SPANNERCG_SPANNER_RPC_TIMEOUT_MS ?? 120_000);
-
-  private static readonly isTransient = isRetryableSpannerError;
 
   /** Parse a positive-integer env knob. Number()/Math.max silently turn a
    *  typo ('six', '6x') into NaN, and Array.from({length: NaN}) spawns ZERO
@@ -552,24 +389,15 @@ export class SpannerStore implements GraphStore {
 
   private async q<T>(sql: string, params?: Record<string, unknown>): Promise<T[]> {
     try {
-      await this.ensureReady();
-      const [rows] = await withOmniHealthWatch(this.profile, () =>
-        this.db.run({
-          sql,
-          params,
-          json: true,
-          gaxOptions: { timeout: SpannerStore.RPC_TIMEOUT_MS },
-        })
-      );
+      const [rows] = await this.db.run({ sql, params, timeoutMs: SpannerStore.RPC_TIMEOUT_MS });
       return rows as T[];
     } catch (err) {
-      this.onRpcError(err);
       throw SpannerStore.asBackendError(err);
     }
   }
 
   /** Streaming counterpart of q(): rows are delivered to `onBatch` in bounded
-   *  batches AS THEY ARRIVE from Spanner instead of buffering the whole result
+   *  batches AS THEY ARRIVE instead of buffering the whole result
    *  set. Peak memory is one batch regardless of result size — the
    *  volume-heavy hydrate reads (a mega-repo pull can be hundreds of thousands
    *  of rows) ride this so they never hold the full result as JS objects,
@@ -584,12 +412,6 @@ export class SpannerStore implements GraphStore {
     batchSize = 2000,
     timeoutMs = SpannerStore.RPC_TIMEOUT_MS,
   ): Promise<{ rows: number; firstRowMs: number; procMs: number }> {
-    try {
-      await this.ensureReady();
-    } catch (err) {
-      this.onRpcError(err);
-      throw SpannerStore.asBackendError(err);
-    }
     return new Promise((resolve, reject) => {
       const t0 = Date.now();
       let firstRowMs = -1;
@@ -597,12 +419,7 @@ export class SpannerStore implements GraphStore {
       let count = 0;
       let failed = false;
       let batch: T[] = [];
-      const stream = this.db.runStream({
-        sql,
-        params,
-        json: true,
-        gaxOptions: { timeout: timeoutMs },
-      });
+      const stream = this.db.runStream({ sql, params, timeoutMs });
       const flush = (): boolean => {
         if (batch.length === 0) return true;
         const p0 = Date.now();
@@ -628,7 +445,6 @@ export class SpannerStore implements GraphStore {
       stream.on('error', (err: Error) => {
         if (failed) return;
         failed = true;
-        this.onRpcError(err);
         reject(SpannerStore.asBackendError(err));
       });
       stream.on('end', () => {
@@ -694,18 +510,13 @@ export class SpannerStore implements GraphStore {
     );
   }
 
-  /** Wrap a client/gRPC failure in the typed error the MCP layer classifies
+  /** Wrap a client failure in the typed error the MCP layer classifies
    *  as success-shaped guidance. Non-Error throwables pass through stringified. */
   private static asBackendError(err: unknown): SpannerBackendError {
     if (err instanceof SpannerBackendError) return err;
     const code = (err as { code?: number }).code;
     const msg = err instanceof Error ? err.message : String(err);
-    const wrapped = new SpannerBackendError(msg, typeof code === 'number' ? code : undefined);
-    const omniHealthCode = (err as { omniHealthCode?: string })?.omniHealthCode;
-    if (omniHealthCode !== undefined) {
-      Object.assign(wrapped, { omniHealthCode });
-    }
-    return wrapped;
+    return new SpannerBackendError(msg, typeof code === 'number' ? code : undefined);
   }
 
   // --- node lookups ---
@@ -805,7 +616,7 @@ export class SpannerStore implements GraphStore {
     const shim = await this.shimQB();
     if (shim) return shim.qb.getNodesByNamePrefix(prefix, limit);
     const rows = await this.q<SpannerNodeRow>(
-      `SELECT ${NODE_COLS} FROM nodes WHERE STARTS_WITH(name, @p) ORDER BY name LIMIT ${intLit(limit)}`,
+      `SELECT ${NODE_COLS} FROM nodes WHERE name >= @p AND name < @p || char(1114111) ORDER BY name LIMIT ${intLit(limit)}`,
       { p: prefix }
     );
     return rows.map(rowToNode);
@@ -985,17 +796,13 @@ export class SpannerStore implements GraphStore {
     return rows.map(rowToEdge);
   }
 
-  // --- search (phase 4: SEARCH/SCORE port of the SQLite FTS pipeline) ---
+  // --- search ---
 
   /**
-   * Full port of QueryBuilder.searchNodes: parse field filters → full-text
-   * stage → LIKE fallback → fuzzy (edit-distance) fallback → exact-name
-   * supplement → multi-signal rescoring → hard path:/name: filters. The
-   * scoring helpers (kindBonus / scorePathRelevance / nameMatchBonus) are
-   * the same modules SQLite uses, so ranking behavior stays aligned; only
-   * the raw relevance stage differs (Spanner SEARCH()/SCORE() over the
-   * tokenlist columns instead of FTS5 bm25 — both tokenize camelCase names
-   * as single lowercased tokens, validated in the phase-2 spike).
+   * QueryBuilder.searchNodes without FTS5: parse field filters → scored text
+   * scan → fuzzy (edit-distance) fallback → exact-name supplement →
+   * multi-signal rescoring → hard path:/name: filters. The scoring helpers are
+   * the modules the local index uses, so only the raw relevance differs.
    */
   async searchNodes(query: string, options: SearchOptions = {}): Promise<SearchResult[]> {
     const shim = await this.shimQB();
@@ -1015,12 +822,8 @@ export class SpannerStore implements GraphStore {
     const text = parsed.text;
 
     let results = text
-      ? await this.searchNodesFullText(text, { kinds, languages, limit, offset })
+      ? await this.searchNodesByText(text, { kinds, languages, limit, offset })
       : await this.searchAllByFilters({ kinds, languages, limit: limit * 5 });
-
-    if (results.length === 0 && text.length >= 2) {
-      results = await this.searchNodesLike(text, { kinds, languages, limit, offset });
-    }
 
     if (results.length === 0 && text.length >= 3) {
       results = await this.searchNodesFuzzy(text, { kinds, languages, limit });
@@ -1093,38 +896,22 @@ export class SpannerStore implements GraphStore {
   }
 
   /**
-   * The Spanner full-text stage. Weighted per-tokenlist SCORE sum replaces
-   * FTS5's `bm25(nodes_fts, 0, 20, 5, 1, 2)` — Spanner scores each
-   * tokenlist independently, so the column weights are explicit:
-   * name*20 + qualified_name*5 + signature*2 + docstring*1.
-   *
-   * Prefix semantics: FTS5 ran `"term"*` against every column; here the
-   * n-gram SEARCH_SUBSTRING leg covers the NAME column (weight-20, the one
-   * that decides rankings) and the fulltext legs cover whole-token matches
-   * everywhere. Substring-only hits score 0 from SCORE() and rank after
-   * token matches — then the shared rescoring pass (nameMatchBonus etc.)
-   * differentiates them, same as the SQLite pipeline.
+   * Score every node by where it contains each term: its name first, then the
+   * qualified name, then signature and docstring.
+   * ponytail: a full table scan, and SQLite LOWER() folds ASCII only; it runs
+   * only when the local search index cannot.
    */
-  private async searchNodesFullText(
-    query: string,
-    options: SearchOptions
-  ): Promise<SearchResult[]> {
+  private async searchNodesByText(query: string, options: SearchOptions): Promise<SearchResult[]> {
     const { kinds, languages, limit = 100, offset = 0 } = options;
-
-    // Same sanitization as the FTS5 path (#173: `::` splits qualifiers),
-    // plus rquery-reserved characters, since terms are joined into one
-    // rquery string.
+    // Same sanitization as the FTS5 path (#173: `::` splits qualifiers).
     const terms = query
+      .toLowerCase()
       .replace(/::/g, ' ')
-      .replace(/['"*():^|&-]/g, ' ')
+      .replace(/['"*():^|&]/g, ' ')
       .split(/\s+/)
-      .filter((t) => t.length > 0)
-      .filter((t) => !/^(AND|OR|NOT|NEAR)$/i.test(t));
+      .filter((t) => t.length > 0 && !/^(and|or|not|near)$/.test(t));
     if (terms.length === 0) return [];
-    const rquery = terms.join(' OR ');
-
-    const ftsLimit = Math.max(limit * 5, 100);
-    const params: Record<string, unknown> = { rq: rquery, sub: query };
+    const params: Record<string, unknown> = { terms: [...new Set(terms)] };
     let filter = '';
     if (kinds && kinds.length > 0) {
       filter += ' AND kind IN UNNEST(@kinds)';
@@ -1134,207 +921,34 @@ export class SpannerStore implements GraphStore {
       filter += ' AND language IN UNNEST(@langs)';
       params.langs = languages;
     }
-
-    try {
-      const rows = await this.q<SpannerNodeRow & { score: number }>(
-        `SELECT ${NODE_COLS},
-          (SCORE(name_tokens, @rq) * 20 + SCORE(qname_tokens, @rq) * 5 +
-           SCORE(sig_tokens, @rq) * 2 + SCORE(doc_tokens, @rq)) AS score
-         FROM nodes
-         WHERE (SEARCH(name_tokens, @rq) OR SEARCH(qname_tokens, @rq)
-            OR SEARCH(doc_tokens, @rq) OR SEARCH(sig_tokens, @rq)
-            OR SEARCH_SUBSTRING(name_prefix_tokens, @sub))${filter}
-         ORDER BY score DESC LIMIT ${intLit(ftsLimit)} OFFSET ${intLit(offset)}`,
-        params
-      );
-      return rows.map((row) => ({ node: rowToNode(row), score: row.score }));
-    } catch {
-      // rquery syntax edge — same contract as the FTS5 path: fall through
-      // to the LIKE stage.
-      return [];
-    }
+    const rows = await this.q<SpannerNodeRow & { score: number }>(
+      `SELECT * FROM (
+         SELECT ${NODE_COLS}, SUM(CASE
+           WHEN name_lower = term THEN 20
+           WHEN instr(name_lower, term) = 1 THEN 15
+           WHEN instr(name_lower, term) > 0 THEN 10
+           WHEN instr(LOWER(qualified_name), term) > 0 THEN 5
+           WHEN instr(LOWER(COALESCE(signature, '') || ' ' || COALESCE(docstring, '')), term) > 0 THEN 1
+           ELSE 0 END) AS score
+         FROM nodes, (SELECT value AS term FROM json_each(@terms))
+         WHERE TRUE${filter}
+         GROUP BY id)
+       WHERE score > 0
+       ORDER BY score DESC, LENGTH(name), id
+       LIMIT ${intLit(Math.max(limit * 5, 100))} OFFSET ${intLit(offset)}`,
+      params
+    );
+    return rows.map((row) => ({ node: rowToNode(row), score: row.score }));
   }
 
-  /**
-   * Run MANY full-text searches in ONE round trip, keeping per-term
-   * attribution (a UNION ALL of per-term SELECTs, each tagging its rows with
-   * the term). Semantics per term are identical to `searchNodesFullText`;
-   * this only removes the per-term RPC. Terms are validated to a safe token
-   * shape before inlining (they are already sanitized query fragments).
-   */
+  /** `searchNodes` for many queries, keeping the answers apart. */
   async searchNodesMulti(
     queries: string[],
     options: SearchOptions = {}
   ): Promise<Map<string, SearchResult[]>> {
-    const shim = await this.shimQB();
-    if (shim) return new Map(queries.map((qy) => [qy, shim.qb.searchNodes(qy, options)]));
-    const out = new Map<string, SearchResult[]>();
-    for (const qy of queries) out.set(qy, []);
-    const safe = queries.filter((qy) => /^[A-Za-z0-9_$.:\/ -]{1,120}$/.test(qy));
-    if (safe.length === 0) return out;
-
-    // ONE full-text query for EVERY term.
-    //
-    // `SEARCH()`'s rquery argument must be a literal or query parameter — it
-    // can NOT be a correlated column, so `UNNEST(@terms)` joins are
-    // impossible. What works: OR the terms into a single rquery for the
-    // WHERE, and recover per-term attribution with one SCORE() expression
-    // per term in the SELECT (each takes its own parameter). Substring
-    // (prefix) matching needs its own per-term leg, so those are OR'd in
-    // too. Measured on the 100-PU dev instance, 16 terms: 561ms for this
-    // one query vs 1,152ms for 16 parallel singles — and it removes 15 RPCs.
-    // Set SPANNERCG_SEARCH_UNION=0 to fall back to independent queries.
-    if (process.env.SPANNERCG_SEARCH_UNION === '0') {
-      const lists = await Promise.all(
-        safe.map((qy) => this.searchNodes(qy, options).catch(() => [] as SearchResult[]))
-      );
-      safe.forEach((qy, i) => out.set(qy, lists[i]!));
-      return out;
-    }
-
-    const { kinds, languages, limit = 100 } = options;
-    const perTerm = Math.max(limit * 5, 100);
-    const sanitize = (qy: string) =>
-      qy
-        .replace(/::/g, ' ')
-        .replace(/['"*():^|&-]/g, ' ')
-        .split(/\s+/)
-        .filter((t) => t.length > 0 && !/^(AND|OR|NOT|NEAR)$/i.test(t))
-        .join(' OR ');
-
-    const params: Record<string, unknown> = {};
-    const rqs: string[] = [];
-    safe.forEach((qy, i) => {
-      const rq = sanitize(qy);
-      rqs.push(rq);
-      params[`rq${i}`] = rq;
-      params[`sub${i}`] = qy;
-    });
-    params.rqAll = rqs.filter(Boolean).join(' OR ');
-    let filter = '';
-    if (kinds && kinds.length > 0) {
-      filter += ' AND kind IN UNNEST(@kinds)';
-      params.kinds = kinds;
-    }
-    if (languages && languages.length > 0) {
-      filter += ' AND language IN UNNEST(@langs)';
-      params.langs = languages;
-    }
-    const scoreCols = safe
-      .map(
-        (_, i) =>
-          `(SCORE(name_tokens, @rq${i}) * 20 + SCORE(qname_tokens, @rq${i}) * 5 +` +
-          ` SCORE(sig_tokens, @rq${i}) * 2 + SCORE(doc_tokens, @rq${i})) AS s${i}`
-      )
-      .join(',\n         ');
-    const subLegs = safe.map((_, i) => `SEARCH_SUBSTRING(name_prefix_tokens, @sub${i})`).join(' OR ');
-    // Global cap. Rows are ordered by their BEST per-term score so the cap
-    // keeps what any term would have ranked highest; terms left empty by the
-    // cap are re-run individually below, so this trades a little redundancy
-    // for a much smaller result transfer (each row carries N score columns).
-    const globalLimit = Math.min(Math.max(perTerm, 200) * 2, 1200);
-    const bestScore = safe.length === 1 ? 's0' : `GREATEST(${safe.map((_, i) => `s${i}`).join(', ')})`;
-
-    try {
-      // SCORE() needs query-optimizer v6+; a query this shape otherwise
-      // falls back to an older optimizer and fails.
-      const rows = await this.q<SpannerNodeRow & Record<string, number>>(
-        `@{optimizer_version=6}
-         SELECT ${NODE_COLS},
-         ${scoreCols}
-         FROM nodes
-         WHERE (SEARCH(name_tokens, @rqAll) OR SEARCH(qname_tokens, @rqAll)
-            OR SEARCH(doc_tokens, @rqAll) OR SEARCH(sig_tokens, @rqAll)
-            OR ${subLegs})${filter}
-         ORDER BY ${bestScore} DESC
-         LIMIT ${intLit(globalLimit)}`,
-        params
-      );
-      // Per-term extraction reproducing each single query's result set: a row
-      // belongs to term i when its full-text score is non-zero OR its name
-      // contains the term (what SEARCH_SUBSTRING matched on). Ordering and
-      // the per-term LIMIT are then applied exactly as the single query did.
-      safe.forEach((qy, i) => {
-        const needle = qy.toLowerCase();
-        const hits: SearchResult[] = [];
-        for (const row of rows) {
-          const score = Number(row[`s${i}`] ?? 0);
-          const substringHit = row.name.toLowerCase().includes(needle);
-          if (score <= 0 && !substringHit) continue;
-          hits.push({ node: rowToNode(row), score });
-        }
-        hits.sort((a, b) => b.score - a.score);
-        out.set(qy, hits.slice(0, perTerm));
-      });
-    } catch {
-      // Any shape/optimizer edge — fall back to independent queries.
-      const lists = await Promise.all(
-        safe.map((qy) => this.searchNodes(qy, options).catch(() => [] as SearchResult[]))
-      );
-      safe.forEach((qy, i) => out.set(qy, lists[i]!));
-      return out;
-    }
-
-    // Exact-name supplement for EVERY term in one query (each single query
-    // ran its own), then the shared rescoring pass per term.
-    const supplementNames = safe.map((qy) => qy.toLowerCase());
-    let supplement: Map<string, SpannerNodeRow[]> = new Map();
-    try {
-      const sp: Record<string, unknown> = { names: supplementNames };
-      let sql = `SELECT ${NODE_COLS} FROM nodes WHERE name_lower IN UNNEST(@names)`;
-      if (kinds && kinds.length > 0) {
-        sql += ' AND kind IN UNNEST(@kinds)';
-        sp.kinds = kinds;
-      }
-      if (languages && languages.length > 0) {
-        sql += ' AND language IN UNNEST(@langs)';
-        sp.langs = languages;
-      }
-      const rows = await this.q<SpannerNodeRow>(sql, sp);
-      supplement = new Map();
-      for (const n of supplementNames) supplement.set(n, []);
-      for (const row of rows) supplement.get(row.name.toLowerCase())?.push(row);
-    } catch {
-      supplement = new Map();
-    }
-
-    for (const qy of safe) {
-      let results = out.get(qy) ?? [];
-      const supp = supplement.get(qy.toLowerCase()) ?? [];
-      if (results.length > 0 && supp.length > 0) {
-        const existing = new Set(results.map((r) => r.node.id));
-        const maxScore = Math.max(...results.map((r) => r.score));
-        for (const row of supp.slice(0, 20)) {
-          if (existing.has(row.id)) continue;
-          existing.add(row.id);
-          results.push({ node: rowToNode(row), score: maxScore });
-        }
-      }
-      if (results.length > 0) {
-        results = results.map((r) => ({
-          ...r,
-          score:
-            r.score +
-            kindBonus(r.node.kind) +
-            scorePathRelevance(r.node.filePath, qy, this.projectNameTokens) +
-            nameMatchBonus(r.node.name, qy),
-        }));
-        results.sort((a, b) => b.score - a.score);
-        if (results.length > limit) results = results.slice(0, limit);
-      }
-      out.set(qy, results);
-    }
-
-    // Terms with nothing yet fall back to the full single-term pipeline
-    // (LIKE, then fuzzy) — rare, and only for those terms.
-    const empties = safe.filter((qy) => (out.get(qy) ?? []).length === 0);
-    if (empties.length > 0) {
-      const lists = await Promise.all(
-        empties.map((qy) => this.searchNodes(qy, options).catch(() => [] as SearchResult[]))
-      );
-      empties.forEach((qy, i) => out.set(qy, lists[i]!));
-    }
-    return out;
+    return new Map(
+      await Promise.all(queries.map(async (qy) => [qy, await this.searchNodes(qy, options)] as const))
+    );
   }
 
   /** Filters-only path (`kind:function` with no text). */
@@ -1357,42 +971,6 @@ export class SpannerStore implements GraphStore {
     sql += ` ORDER BY name LIMIT ${intLit(limit)}`;
     const rows = await this.q<SpannerNodeRow>(sql, params);
     return rows.map((row) => ({ node: rowToNode(row), score: 1 }));
-  }
-
-  /**
-   * LIKE fallback, matched through LOWER()/name_lower to replicate SQLite
-   * LIKE's ASCII case-insensitivity (GoogleSQL LIKE is case-sensitive).
-   */
-  private async searchNodesLike(query: string, options: SearchOptions): Promise<SearchResult[]> {
-    const { kinds, languages, limit = 100, offset = 0 } = options;
-    const lowered = query.toLowerCase();
-    const params: Record<string, unknown> = {
-      exact: lowered,
-      startsWith: `${lowered}%`,
-      contains: `%${lowered}%`,
-    };
-    let sql = `
-      SELECT ${NODE_COLS},
-        CASE
-          WHEN name_lower = @exact THEN 1.0
-          WHEN name_lower LIKE @startsWith THEN 0.9
-          WHEN name_lower LIKE @contains THEN 0.8
-          WHEN LOWER(qualified_name) LIKE @contains THEN 0.7
-          ELSE 0.5
-        END AS score
-      FROM nodes
-      WHERE (name_lower LIKE @contains OR LOWER(qualified_name) LIKE @contains)`;
-    if (kinds && kinds.length > 0) {
-      sql += ' AND kind IN UNNEST(@kinds)';
-      params.kinds = kinds;
-    }
-    if (languages && languages.length > 0) {
-      sql += ' AND language IN UNNEST(@langs)';
-      params.langs = languages;
-    }
-    sql += ` ORDER BY score DESC, LENGTH(name) ASC LIMIT ${intLit(limit)} OFFSET ${intLit(offset)}`;
-    const rows = await this.q<SpannerNodeRow & { score: number }>(sql, params);
-    return rows.map((row) => ({ node: rowToNode(row), score: row.score }));
   }
 
   /** Fuzzy fallback: bounded edit distance over the distinct name set. */
@@ -1507,24 +1085,18 @@ export class SpannerStore implements GraphStore {
     return allResults.slice(0, limit);
   }
 
-  /**
-   * Many substring lookups in ONE round trip (per-term attribution kept via
-   * a parenthesized UNION ALL of per-term legs) — the batched form of the
-   * camel-infix / compound-term scans, which issue two lookups per query
-   * token.
-   */
+  /** `findNodesByNameSubstring` for many substrings in one round trip. */
   async findNodesByNameSubstringMulti(
     substrings: string[],
     options: SearchOptions & { excludePrefix?: boolean } = {}
   ): Promise<Map<string, SearchResult[]>> {
-    const shimM = await this.shimQB();
-    if (shimM) return new Map(substrings.map((sub) => [sub, shimM.qb.findNodesByNameSubstring(sub, options)]));
+    const shim = await this.shimQB();
+    if (shim) return new Map(substrings.map((sub) => [sub, shim.qb.findNodesByNameSubstring(sub, options)]));
     const out = new Map<string, SearchResult[]>();
     for (const sub of substrings) out.set(sub, []);
-    const safe = substrings.filter((x) => /^[A-Za-z0-9_$]{1,80}$/.test(x));
-    if (safe.length === 0) return out;
+    if (substrings.length === 0) return out;
     const { kinds, languages, limit = 30, excludePrefix } = options;
-    const params: Record<string, unknown> = {};
+    const params: Record<string, unknown> = { terms: [...new Set(substrings.map((sub) => sub.toLowerCase()))] };
     let filter = '';
     if (kinds && kinds.length > 0) {
       filter += ' AND kind IN UNNEST(@kinds)';
@@ -1534,56 +1106,30 @@ export class SpannerStore implements GraphStore {
       filter += ' AND language IN UNNEST(@langs)';
       params.langs = languages;
     }
-    const legs = safe.map((sub, i) => {
-      const lower = sub.toLowerCase();
-      params[`pat${i}`] = `%${lower}%`;
-      params[`sub${i}`] = lower;
-      params[`term${i}`] = sub;
-      const prefixClause = excludePrefix ? ` AND NOT STARTS_WITH(name_lower, @sub${i})` : '';
-      return `(SELECT @term${i} AS term, ${NODE_COLS} FROM nodes
-         WHERE name_lower LIKE @pat${i}${prefixClause}${filter}
-         ORDER BY LENGTH(name) ASC LIMIT ${intLit(limit)})`;
-    });
-    try {
-      const rows = await this.q<SpannerNodeRow & { term: string }>(legs.join('\nUNION ALL\n'), params);
-      for (const row of rows) out.get(row.term)?.push({ node: rowToNode(row), score: 1.0 });
-      return out;
-    } catch {
-      const results = await Promise.all(
-        substrings.map((sub) => this.findNodesByNameSubstring(sub, options).catch(() => [] as SearchResult[]))
-      );
-      substrings.forEach((sub, i) => out.set(sub, results[i]!));
-      return out;
+    const rows = await this.q<SpannerNodeRow & { term: string }>(
+      `SELECT * FROM (
+         SELECT term, ${NODE_COLS}, ROW_NUMBER() OVER (PARTITION BY term ORDER BY LENGTH(name), id) AS rank
+         FROM nodes, (SELECT value AS term FROM json_each(@terms))
+         WHERE instr(name_lower, term) > ${excludePrefix ? 1 : 0}${filter})
+       WHERE rank <= ${intLit(limit)}
+       ORDER BY term, rank`,
+      params
+    );
+    const byTerm = new Map<string, SearchResult[]>();
+    for (const row of rows) {
+      const hits = byTerm.get(row.term) ?? [];
+      hits.push({ node: rowToNode(row), score: 1.0 });
+      byTerm.set(row.term, hits);
     }
+    for (const sub of substrings) out.set(sub, byTerm.get(sub.toLowerCase()) ?? []);
+    return out;
   }
 
   async findNodesByNameSubstring(
     substring: string,
     options: SearchOptions & { excludePrefix?: boolean } = {}
   ): Promise<SearchResult[]> {
-    const shim = await this.shimQB();
-    if (shim) return shim.qb.findNodesByNameSubstring(substring, options);
-    const { kinds, languages, limit = 30, excludePrefix } = options;
-    // SQLite LIKE is ASCII-case-insensitive; GoogleSQL LIKE is not — match
-    // through the name_lower generated column to keep behavior identical.
-    const sub = substring.toLowerCase().replace(/[%_]/g, '');
-    const params: Record<string, unknown> = { pat: `%${sub}%` };
-    let sql = `SELECT ${NODE_COLS} FROM nodes WHERE name_lower LIKE @pat`;
-    if (excludePrefix) {
-      sql += ' AND NOT STARTS_WITH(name_lower, @sub)';
-      params.sub = sub;
-    }
-    if (kinds && kinds.length > 0) {
-      sql += ' AND kind IN UNNEST(@kinds)';
-      params.kinds = kinds;
-    }
-    if (languages && languages.length > 0) {
-      sql += ' AND language IN UNNEST(@langs)';
-      params.langs = languages;
-    }
-    sql += ` ORDER BY LENGTH(name) ASC LIMIT ${intLit(limit)}`;
-    const rows = await this.q<SpannerNodeRow>(sql, params);
-    return rows.map((row) => ({ node: rowToNode(row), score: 1.0 }));
+    return (await this.findNodesByNameSubstringMulti([substring], options)).get(substring)!;
   }
 
   // --- files ---
@@ -1625,22 +1171,12 @@ export class SpannerStore implements GraphStore {
     // best-effort-skipped push (its hash no longer matches the marker) is
     // filtered out — served as ABSENT, never as the file's current source.
     // So a body is either exactly the indexed source or nothing.
-    let rows: Array<{ path: string; content: string | null }>;
-    try {
-      rows = await this.q<{ path: string; content: string | null }>(
-        `SELECT fc.path AS path, fc.content AS content
-           FROM file_contents fc JOIN files f ON f.path = fc.path
-          WHERE fc.path IN UNNEST(@paths) AND fc.content_hash = f.content_hash`,
-        { paths: [...new Set(paths)] }
-      );
-    } catch (err) {
-      // A graph database created before the file_contents table exists → no
-      // stored bodies. Degrade to absent (the SourceProvider falls back to
-      // as-built-unavailable), symmetric with the write path.
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/table not found|file_contents/i.test(msg)) return out;
-      throw err;
-    }
+    const rows = await this.q<{ path: string; content: string | null }>(
+      `SELECT fc.path AS path, fc.content AS content
+         FROM file_contents fc JOIN files f ON f.path = fc.path
+        WHERE fc.path IN UNNEST(@paths) AND fc.content_hash = f.content_hash`,
+      { paths: [...new Set(paths)] }
+    );
     for (const r of rows) {
       if (typeof r.content === 'string') out.set(r.path, r.content);
     }
@@ -1650,7 +1186,7 @@ export class SpannerStore implements GraphStore {
   /**
    * Write stored source bodies for the given files (E3 / task #54). One
    * batched write of single-row upserts, mirroring the slab stages. Rows
-   * interleave in `files` (ON DELETE CASCADE), so they MUST be written AFTER
+   * reference `files` (ON DELETE CASCADE), so they MUST be written AFTER
    * the parent `files` rows exist — callers invoke this only post-slab.
    * content_hash is the file's authoritative raw-text hash (identical to the
    * `files` row); never re-hash here.
@@ -1664,18 +1200,7 @@ export class SpannerStore implements GraphStore {
         content_hash: e.contentHash,
       }))
     );
-    try {
-      await this.batchWrite(groups);
-    } catch (err) {
-      // A graph database created by a build that predates file_contents has no
-      // such table. The READ path already degrades (getFileContents → empty),
-      // so the WRITE path must too — skip storing bodies rather than failing the
-      // whole push. The DB gains the table only on a fresh create (drop-repo +
-      // index); until then it simply serves no stored bodies.
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/table not found|file_contents/i.test(msg)) return;
-      throw err;
-    }
+    await this.batchWrite(groups);
   }
 
   /** LIMIT-1 probe: does the remote graph carry ANY SCIP coverage? Cheap
@@ -1698,7 +1223,7 @@ export class SpannerStore implements GraphStore {
   }
 
   /** Return the subset of `filePaths` that currently have at least one `nodes`
-   *  row in Spanner (served by `idx_nodes_file_line`'s `file_path` prefix —
+   *  row (served by `idx_nodes_file_line`'s `file_path` prefix —
    *  never scans `unresolved_refs`). Used by `pushGraphToSpanner` to avoid
    *  sending brand-new or untouched un-receipted files into `deleteFiles`. */
   async filterPathsWithRemoteNodes(filePaths: string[]): Promise<string[]> {
@@ -1842,7 +1367,7 @@ export class SpannerStore implements GraphStore {
    *  repo-wide variant selected every fact in the graph and relied on the
    *  scratch's FK drop to discard the unattached ones; at mega scale that read
    *  grew with total repo size while a delta sync kept only a sliver.)
-   *  Chunkable: single positive IN on the interleave parent key. */
+   *  Chunkable: single positive IN on the edge key's first column. */
   async getVerifiedOverridesBySourceIds(ids: string[]): Promise<Edge[]> {
     if (ids.length === 0) return [];
     const rows = await this.q<SpannerEdgeRow>(
@@ -2197,48 +1722,33 @@ export class SpannerStore implements GraphStore {
   }
 
   async setMetadata(key: string, value: string): Promise<void> {
-    await this.ensureReady();
-    try {
-      await this.db.table('project_metadata').upsert({ key, value, updated_at: Date.now() });
-    } catch (err) {
-      this.onRpcError(err);
-      throw err;
-    }
+    const g = new SpannerMutationGroup();
+    g.upsert('project_metadata', { key, value, updated_at: Date.now() });
+    await this.db.commit(g.mutations);
   }
 
   /**
    * Compare-and-set a metadata key in ONE read-write transaction (registry
    * design §4.1 step 3 — the per-repo fence key). `allow` decides from the
    * current value (null = absent) whether the write may proceed; returns
-   * whether it did. The read acquires the row's lock, so two racing CAS
-   * calls serialize — exactly one of `allow(old)` views can win.
+   * whether it did. The write is refused, and `allow` asked again, if the value
+   * changed since it was read — exactly one of two racing calls can win.
    */
   async casMetadata(
     key: string,
     next: string,
     allow: (current: string | null) => boolean
   ): Promise<boolean> {
-    await this.ensureReady();
-    try {
-      return await this.db.runTransactionAsync(async (txn) => {
-        const [rows] = await txn.run({
-          sql: 'SELECT value FROM project_metadata WHERE key = @k',
-          params: { k: key },
-          json: true,
-        });
-        const current = (rows[0]?.value as string | undefined) ?? null;
-        if (!allow(current)) {
-          txn.end();
-          return false;
-        }
-        txn.upsert('project_metadata', { key, value: next, updated_at: Date.now() });
-        await txn.commit();
-        return true;
+    return this.db.runTransactionAsync(async (txn) => {
+      const [rows] = await txn.run({
+        sql: 'SELECT value FROM project_metadata WHERE key = @k',
+        params: { k: key },
       });
-    } catch (err) {
-      this.onRpcError(err);
-      throw err;
-    }
+      if (!allow((rows[0]?.value as string | undefined) ?? null)) return false;
+      txn.upsert('project_metadata', { key, value: next, updated_at: Date.now() });
+      await txn.commit();
+      return true;
+    });
   }
 
   /**
@@ -2252,33 +1762,22 @@ export class SpannerStore implements GraphStore {
     entries: Record<string, string>,
     guard?: { key: string; expect: (current: string | null) => boolean }
   ): Promise<boolean> {
-    await this.ensureReady();
-    try {
-      return await this.db.runTransactionAsync(async (txn) => {
-        if (guard) {
-          const [rows] = await txn.run({
-            sql: 'SELECT value FROM project_metadata WHERE key = @k',
-            params: { k: guard.key },
-            json: true,
-          });
-          const current = (rows[0]?.value as string | undefined) ?? null;
-          if (!guard.expect(current)) {
-            txn.end();
-            return false;
-          }
-        }
-        const now = Date.now();
-        txn.upsert(
-          'project_metadata',
-          Object.entries(entries).map(([key, value]) => ({ key, value, updated_at: now }))
-        );
-        await txn.commit();
-        return true;
-      });
-    } catch (err) {
-      this.onRpcError(err);
-      throw err;
-    }
+    return this.db.runTransactionAsync(async (txn) => {
+      if (guard) {
+        const [rows] = await txn.run({
+          sql: 'SELECT value FROM project_metadata WHERE key = @k',
+          params: { k: guard.key },
+        });
+        if (!guard.expect((rows[0]?.value as string | undefined) ?? null)) return false;
+      }
+      const now = Date.now();
+      txn.upsert(
+        'project_metadata',
+        Object.entries(entries).map(([key, value]) => ({ key, value, updated_at: now }))
+      );
+      await txn.commit();
+      return true;
+    });
   }
 
   async getSegmentNameCounts(segments: string[]): Promise<Map<string, number>> {
@@ -2298,11 +1797,12 @@ export class SpannerStore implements GraphStore {
   ): Promise<Array<{ name: string; matches: number }>> {
     if (variants.length === 0) return [];
     // Fold variants back to their original word inside SQL, same as SQLite
-    // (#1146) — via an UNNEST(STRUCT) join instead of a CASE ladder.
+    // (#1146) — via a join instead of a CASE ladder.
     const rows = await this.q<{ name: string; matches: number }>(
       `SELECT v.name, COUNT(DISTINCT m.word) AS matches
        FROM name_segment_vocab v
-       JOIN UNNEST(@pairs) AS m ON v.segment = m.segment
+       JOIN (SELECT json_extract(value, '$.segment') AS segment, json_extract(value, '$.word') AS word
+             FROM json_each(@pairs)) m ON v.segment = m.segment
        GROUP BY v.name
        HAVING matches >= ${intLit(minWords)}
        ORDER BY matches DESC, LENGTH(v.name) ASC
@@ -2329,7 +1829,7 @@ export class SpannerStore implements GraphStore {
   }
 
   // ===========================================================================
-  // Write path (phase 3 — docs/design/spanner-backend.md §5)
+  // Write path
   // ===========================================================================
 
   /**
@@ -2353,13 +1853,11 @@ export class SpannerStore implements GraphStore {
     const MAX_ATTEMPTS = 4;
     const sendChunk = (chunk: SpannerMutationGroup[]): Promise<void> =>
       runBatchWriteChunkWithRetry({
-        label: 'Spanner',
+        label: 'Graph',
         chunk,
         maxAttempts: MAX_ATTEMPTS,
         backoffMs: (attempt) => jitteredBackoffMs(attempt),
-        beforeAttempt: () => this.ensureReady(),
         openStream: (reqGroups) => this.db.batchWriteAtLeastOnce(reqGroups),
-        onRpcError: (e) => this.onRpcError(e),
         wrapStreamError: (e) => SpannerStore.asBackendError(e),
         getGroupTargets: (g) => this.groupTargets.get(g),
       });
@@ -2367,22 +1865,19 @@ export class SpannerStore implements GraphStore {
     // atomic units using idempotent mutations (`upsert`/`deleteRows`/`update`),
     // so parallel chunks cannot interleave into wrong state — and callers
     // already sequence dependent stages (nodes→edges→files) across separate
-    // batchWrite calls. Default 1 preserves historical behavior.
-    const CONCURRENCY = SpannerStore.envConcurrency('SPANNERCG_BATCHWRITE_CONCURRENCY', 1);
-    // Requests are bounded by BYTES as well as by group count: Spanner rejects
-    // any request over 100MiB, and count alone says nothing about size — a
-    // stored-source push of ~24KB average file bodies (roslyn) built a ~237MB
-    // request at 10,000 groups and failed deterministically. Group sizes were
-    // estimated at construction (see group()); a group with no recorded size
-    // charges a conservative default.
+    // batchWrite calls. The database applies them one at a time; overlap only
+    // hides the network and serialization time.
+    const CONCURRENCY = SpannerStore.envConcurrency('SPANNERCG_BATCHWRITE_CONCURRENCY', 4);
+    // Requests are bounded by BYTES as well as by group count: count alone says
+    // nothing about size once source bodies are stored. A group with no recorded
+    // size charges a conservative default.
     const MAX_BYTES = resolveByteBudget();
     const sizeOf = (g: SpannerMutationGroup): number => this.groupBytes.get(g) ?? 1024;
     for (const g of groups) {
       const est = sizeOf(g);
       if (est > SPANNER_REQUEST_HARD_LIMIT * 0.95) {
         throw new Error(
-          `A single Spanner mutation group is ~${Math.round(est / 1024 / 1024)}MB — over Spanner's 100MiB ` +
-          `per-request limit and impossible to send. This indicates a single oversized row; please report it.`
+          `A single row group is ~${Math.round(est / 1024 / 1024)}MB, too large for one request. Please report it.`
         );
       }
     }
@@ -2411,7 +1906,7 @@ export class SpannerStore implements GraphStore {
   private groupTargets = new WeakMap<SpannerMutationGroup, GroupTargetMeta[]>();
 
   private group(build: (g: SpannerMutationGroup) => void): SpannerMutationGroup {
-    const g = new this.mod.MutationGroup();
+    const g = new SpannerMutationGroup();
     let bytes = 0;
     const targets: GroupTargetMeta[] = [];
     build(withByteMeter(g, (n) => { bytes += n; }, { onMutation: (m) => targets.push(m) }));
@@ -2421,10 +1916,12 @@ export class SpannerStore implements GraphStore {
   }
 
   private static nodeToRow(node: Node, fileSeq: number): Record<string, unknown> {
+    const name = clampIndexedString(node.name);
     return {
       id: node.id,
       kind: node.kind,
-      name: clampIndexedString(node.name),
+      name,
+      name_lower: name.toLowerCase(),
       qualified_name: clampIndexedString(node.qualifiedName, 4000),
       file_path: clampIndexedString(node.filePath),
       language: node.language,
@@ -2432,8 +1929,9 @@ export class SpannerStore implements GraphStore {
       end_line: Math.trunc(node.endLine),
       start_column: Math.trunc(node.startColumn),
       end_column: Math.trunc(node.endColumn),
-      docstring: node.docstring ?? null,
-      signature: node.signature ?? null,
+      // A row may hold 8 MB.
+      docstring: node.docstring ? clampIndexedString(node.docstring, 1_000_000) : null,
+      signature: node.signature ? clampIndexedString(node.signature, 1_000_000) : null,
       visibility: node.visibility ?? null,
       is_exported: node.isExported === true,
       is_async: node.isAsync === true,
@@ -2449,13 +1947,10 @@ export class SpannerStore implements GraphStore {
 
   /**
    * Vocab rows for one node — the (segment → name) pairs prose search looks
-   * up. Both columns form name_segment_vocab's PRIMARY KEY, so the pair
-   * counts toward Spanner's 8,192-byte key cap: the name must go through the
-   * SAME clamp nodeToRow applies, or a single pathological identifier kills
-   * the entire push (valkey's valkeymodule.h — a macro-collapsed 21,838-byte
-   * "function" name — did exactly that). Clamping before splitting keeps
-   * every vocab row pointing at the name as remotely stored; segments are
-   * ≤32 chars by construction, so the clamped pair sits far inside budget.
+   * up. The name must go through the SAME clamp nodeToRow applies: clamping
+   * before splitting keeps every vocab row pointing at the name as remotely
+   * stored (valkey's valkeymodule.h has a macro-collapsed 21,838-byte
+   * "function" name).
    */
   static vocabRowsForNode(node: Pick<Node, 'name' | 'kind'>): Array<{ segment: string; name: string }> {
     if (node.kind === 'file' || node.kind === 'import') return [];
@@ -2472,7 +1967,7 @@ export class SpannerStore implements GraphStore {
       throw new Error(`edge ${edge.source}→${edge.target} (${edge.kind}) has no source file path`);
     }
     return {
-      id: edge.source, // interleave parent key = source node id
+      id: edge.source,
       target: edge.target,
       kind: edge.kind,
       line_key: Math.trunc(edge.line ?? -1),
@@ -2538,10 +2033,9 @@ export class SpannerStore implements GraphStore {
   }
 
   /**
-   * Store extraction output for a batch of files — the Spanner equivalent of
-   * per-file `storeFileBundle` transactions, restructured as the THREE-STAGE
-   * flush the interleaved schema requires (an interleaved edge's parent node
-   * must exist at insert):
+   * Store extraction output for a batch of files — the remote equivalent of
+   * per-file `storeFileBundle` transactions, as a THREE-STAGE flush (an edge's
+   * source node must exist when the edge is written):
    *   1. node rows + unresolved refs + segment vocab
    *   2. edge rows (only after every stage-1 group landed)
    *   3. `files` rows (only after stage 2) — a crash between stages leaves
@@ -2549,8 +2043,8 @@ export class SpannerStore implements GraphStore {
    *      idempotent `upsert` + pre-push cleanup heals everything.
    *
    * A bundle's `edges` are the edges its file OWNS (source node lives in the
-   * file). `file_seq` stamps extraction order per file — the Spanner
-   * replacement for SQLite rowid ordering (§4.4).
+   * file). `file_seq` stamps extraction order per file — the remote
+   * replacement for rowid ordering.
    */
   async storeFileBundles(
     bundles: Array<{ nodes: Node[]; edges: Edge[]; refs: UnresolvedReference[]; file: FileRecord }>
@@ -2621,9 +2115,8 @@ export class SpannerStore implements GraphStore {
   }
 
   /**
-   * Remove files and every row hanging off them — the Spanner
-   * delete-by-file. Outgoing edges cascade with their source nodes
-   * (interleave `ON DELETE CASCADE`); INCOMING cross-file edges into the
+   * Remove files and every row hanging off them — the remote
+   * delete-by-file. Outgoing edges cascade with their source nodes; INCOMING cross-file edges into the
    * deleted nodes are collected and deleted explicitly FIRST, so no dangling
    * edge ever points at a missing node. Refs and file rows go by key range.
    */
@@ -2633,12 +2126,9 @@ export class SpannerStore implements GraphStore {
     this.statsCache = null;
     this.dominantCache = null;
     this.dropSearchShim();
-    // Bounded requests throughout: an unbounded UNNEST over tens of
-    // thousands of paths exceeded Omni's read deadline outright (observed
-    // healing a partially-pushed IntelliJ database), and even on real
-    // Spanner giant reads/planning are the wrong shape. Per-chunk deletes
-    // are idempotent, so a death converges on retry regardless of which
-    // subset of chunks completed — a finished chunk's files are simply
+    // Bounded requests throughout. Per-chunk deletes are idempotent, so a death
+    // converges on retry regardless of which subset of chunks completed — a
+    // finished chunk's files are simply
     // un-receipted and re-push later; an interrupted chunk's marker rows
     // survive (marker-last below) and re-enter it into toDelete.
     // An incoming edge whose doomed SOURCE lives in another chunk gets an
@@ -2646,29 +2136,13 @@ export class SpannerStore implements GraphStore {
     const PATH_CHUNK = 500;
     const ID_CHUNK = 5000;
 
-    // The chunk READS get the same transient-retry batchWrite has: 6
-    // concurrent read+commit chains materially raise UNAVAILABLE exposure on
-    // a memory-capped local endpoint (Omni), and a single dropped read would
-    // otherwise abort the whole delete phase. Reads are side-effect-free, so
-    // retrying is strictly safe.
-    const qRetry = async <T>(sql: string, params: Record<string, unknown>): Promise<T[]> => {
-      for (let attempt = 1; ; attempt++) {
-        try {
-          return await this.q<T>(sql, params);
-        } catch (e) {
-          if (attempt >= 4 || !SpannerStore.isTransient(e)) throw e;
-          await new Promise((r) => setTimeout(r, jitteredBackoffMs(attempt)));
-        }
-      }
-    };
-
     const chunks: string[][] = [];
     for (let i = 0; i < filePaths.length; i += PATH_CHUNK) {
       chunks.push(filePaths.slice(i, i + PATH_CHUNK));
     }
 
     const deleteChunk = async (paths: string[]): Promise<void> => {
-      const nodeRows = await qRetry<{ id: string }>(
+      const nodeRows = await this.q<{ id: string }>(
         'SELECT id FROM nodes WHERE file_path IN UNNEST(@paths)',
         { paths }
       );
@@ -2680,10 +2154,10 @@ export class SpannerStore implements GraphStore {
         // cascade only covers edges whose SOURCE dies. Under concurrent
         // chunks the source may die in a PARALLEL chunk between our read and
         // this delete; deleting an already-cascaded edge row is a legal
-        // no-op in Spanner, so either interleaving converges.
+        // no-op, so either interleaving converges.
         for (let j = 0; j < nodeIds.length; j += ID_CHUNK) {
           const ids = nodeIds.slice(j, j + ID_CHUNK);
-          const incoming = await qRetry<{
+          const incoming = await this.q<{
             id: string;
             target: string;
             kind: string;
@@ -2709,7 +2183,7 @@ export class SpannerStore implements GraphStore {
       // Served directly by `idx_unresolved_file_path` in schema.spanner.sql
       // without scanning all `unresolved_refs` rows or filtering client-side.
       const refIds = (
-        await qRetry<{ ref_id: string }>(
+        await this.q<{ ref_id: string }>(
           'SELECT ref_id FROM unresolved_refs WHERE file_path IN UNNEST(@paths)',
           { paths }
         )
@@ -2738,10 +2212,8 @@ export class SpannerStore implements GraphStore {
     // Chunks run CONCURRENTLY (bounded pool): they are independent by
     // construction — nodes/refs/files rows partition by file path, so the
     // only rows two chunks can both touch are cross-chunk edges, and those
-    // deletes are idempotent (see above). Sequential dispatch made a
-    // migration-scale delete (55K files on the 10-node validation run) a
-    // chain of ~550 round trips: 9 minutes with the instance mostly idle.
-    const CONCURRENCY = SpannerStore.envConcurrency('SPANNERCG_DELETE_CONCURRENCY', 6);
+    // deletes are idempotent (see above).
+    const CONCURRENCY = SpannerStore.envConcurrency('SPANNERCG_DELETE_CONCURRENCY', 4);
     // In-flight visibility for migration-scale deletes: persistent per-10%
     // lines as chunks COMPLETE, quiet for ordinary incremental tiers.
     const progressStep = filePaths.length >= 5000 ? Math.max(1, Math.floor(filePaths.length / 10)) : 0;
@@ -2761,7 +2233,7 @@ export class SpannerStore implements GraphStore {
         }
         filesDone += chunks[mine]!.length;
         if (progressStep && filesDone >= nextProgress && filesDone < filePaths.length) {
-          console.log(`Spanner push: ${filesDone}/${filePaths.length} stale files deleted`);
+          console.log(`Push: ${filesDone}/${filePaths.length} stale files deleted`);
           while (nextProgress <= filesDone) nextProgress += progressStep;
         }
       }
@@ -2771,7 +2243,7 @@ export class SpannerStore implements GraphStore {
   }
 
   /**
-   * Persist resolved edges (the resolution pass's output). InsertOrUpdate on
+   * Persist resolved edges (the resolution pass's output). Upsert on
    * the identity PK = SQLite's `INSERT OR IGNORE` against
    * idx_edges_identity. Returns how many DISTINCT edges were written.
    */
@@ -2835,169 +2307,28 @@ export class SpannerStore implements GraphStore {
   }
 
   // ===========================================================================
-  // Server-side graph traversal (GQL over the cg_graph property graph) —
-  // spanner-backend.md §10.1. Used by the remote-attach serving path; every
-  // query is anchored on the low-cardinality side (the maintainer's tuning
-  // rule: 6.9s -> 62ms on a dense hub) and parameterized for plan caching.
+  // Server-side graph queries for the remote-attach serving path
   // ===========================================================================
 
   /**
-   * One shortest-path WITNESS per reachable named sink from a seed, deepest
-   * first — the server-side replacement for explore's per-node flow BFS. The
-   * ≤1-unnamed-bridge rule is validated by the CALLER on the returned path
-   * ids (GQL cannot express adjacent-pair constraints in a quantified path).
-   */
-  async gqlFlowWitnesses(
-    seedId: string,
-    sinkIds: string[]
-  ): Promise<Array<{ sink: string; hops: number; pathIds: string[] }>> {
-    if (sinkIds.length === 0) return [];
-    const rows = await this.q<{ sink: string; hops: number; pj: unknown }>(
-      `GRAPH cg_graph
-       MATCH p = ANY SHORTEST (a:Symbol WHERE a.id = @a)-[e:Ref WHERE e.kind = 'calls']->{1,7}(b:Symbol WHERE b.id IN UNNEST(@sinks) AND b.id <> @a)
-       RETURN b.id AS sink, ARRAY_LENGTH(EDGES(p)) AS hops, SAFE_TO_JSON(p) AS pj
-       ORDER BY hops DESC`,
-      { a: seedId, sinks: sinkIds }
-    );
-    return rows.map((r) => {
-      const pathIds: string[] = [];
-      try {
-        for (const el of r.pj as Array<{ kind?: string; properties?: { id?: string } }>) {
-          if (el.kind === 'node' && el.properties?.id) pathIds.push(el.properties.id);
-        }
-      } catch {
-        /* path JSON shape drift — caller treats empty as unverifiable */
-      }
-      return { sink: r.sink, hops: r.hops, pathIds };
-    });
-  }
-
-  /**
-   * MULTI-SEED flow witnesses: one query for every (seed, sink) pair instead
-   * of one query per seed. Same `ANY SHORTEST` semantics; the caller groups
-   * by seed and keeps the deepest VALID witness per seed exactly as before.
-   * Measured: 8 per-seed queries cost ~8x a single query's CPU on a small
-   * instance — merging removes that multiplier.
-   */
-  async gqlFlowWitnessesMulti(
-    seedIds: string[],
-    sinkIds: string[]
-  ): Promise<Map<string, Array<{ sink: string; hops: number; pathIds: string[] }>>> {
-    const out = new Map<string, Array<{ sink: string; hops: number; pathIds: string[] }>>();
-    for (const id of seedIds) out.set(id, []);
-    if (seedIds.length === 0 || sinkIds.length === 0) return out;
-    const rows = await this.q<{ seed: string; sink: string; hops: number; pj: unknown }>(
-      `GRAPH cg_graph
-       MATCH p = ANY SHORTEST (a:Symbol WHERE a.id IN UNNEST(@seeds))-[e:Ref WHERE e.kind = 'calls']->{1,7}(b:Symbol WHERE b.id IN UNNEST(@sinks))
-       WHERE a.id <> b.id
-       RETURN a.id AS seed, b.id AS sink, ARRAY_LENGTH(EDGES(p)) AS hops, SAFE_TO_JSON(p) AS pj
-       ORDER BY hops DESC`,
-      { seeds: seedIds, sinks: sinkIds }
-    );
-    for (const r of rows) {
-      const pathIds: string[] = [];
-      try {
-        for (const el of r.pj as Array<{ kind?: string; properties?: { id?: string } }>) {
-          if (el.kind === 'node' && el.properties?.id) pathIds.push(el.properties.id);
-        }
-      } catch {
-        /* path JSON shape drift */
-      }
-      out.get(r.seed)?.push({ sink: r.sink, hops: r.hops, pathIds });
-    }
-    return out;
-  }
-
-  /**
-   * The ≤2-hop mixed-direction neighborhood of MANY anchors in one wave —
-   * six direction-sequence legs, each covering every anchor via UNNEST, so
-   * the whole prefetch is 6 queries regardless of anchor count.
+   * The nodes within two edges of `ids`, following edges either way, `ids`
+   * included: what the client's `both`-direction BFS reaches, in one round trip.
    */
   async gqlNeighborhoodIdsMulti(ids: string[]): Promise<string[]> {
     if (ids.length === 0) return [];
-    const H = '@{FORCE_INDEX=_BASE_TABLE}';
-    const legs = [
-      `MATCH TRAIL (a:Symbol WHERE a.id IN UNNEST(@ids))-[${H}e:Ref]->(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id IN UNNEST(@ids))<-[${H}e:Ref]-(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id IN UNNEST(@ids))-[${H}e1:Ref]->(m:Symbol)-[${H}e2:Ref]->(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id IN UNNEST(@ids))<-[${H}e1:Ref]-(m:Symbol)<-[${H}e2:Ref]-(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id IN UNNEST(@ids))-[${H}e1:Ref]->(m:Symbol)<-[${H}e2:Ref]-(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id IN UNNEST(@ids))<-[${H}e1:Ref]-(m:Symbol)-[${H}e2:Ref]->(n:Symbol) RETURN DISTINCT n.id`,
-    ];
-    const results = await Promise.all(
-      legs.map((leg) => this.q<{ id: string }>(`GRAPH cg_graph\n${leg}`, { ids }).catch(() => []))
-    );
-    const out = new Set<string>(ids);
-    for (const rows of results) for (const r of rows) out.add(r.id);
-    return [...out];
-  }
-
-  /**
-   * The ≤2-hop mixed-direction neighborhood of a node — six direction-
-   * sequence legs (out, in, out-out, in-in, out-in, in-out) fired in
-   * PARALLEL; their union equals the client's `both`-direction BFS
-   * reachability exactly (parity-verified; the naive undirected quantifier
-   * measured 10-15s on hub anchors, this form 165-900ms).
-   */
-  async gqlNeighborhoodIds(id: string): Promise<string[]> {
-    const H = '@{FORCE_INDEX=_BASE_TABLE}';
-    const legs = [
-      `MATCH TRAIL (a:Symbol WHERE a.id = @id)-[${H}e:Ref]->(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id = @id)<-[${H}e:Ref]-(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id = @id)-[${H}e1:Ref]->(m:Symbol)-[${H}e2:Ref]->(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id = @id)<-[${H}e1:Ref]-(m:Symbol)<-[${H}e2:Ref]-(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id = @id)-[${H}e1:Ref]->(m:Symbol)<-[${H}e2:Ref]-(n:Symbol) RETURN DISTINCT n.id`,
-      `MATCH TRAIL (a:Symbol WHERE a.id = @id)<-[${H}e1:Ref]-(m:Symbol)-[${H}e2:Ref]->(n:Symbol) RETURN DISTINCT n.id`,
-    ];
-    const results = await Promise.all(
-      legs.map((leg) => this.q<{ id: string }>(`GRAPH cg_graph
-${leg}`, { id }).catch(() => []))
-    );
-    const out = new Set<string>();
-    for (const rows of results) for (const r of rows) out.add(r.id);
-    out.delete(id);
-    return [...out];
-  }
-
-  /**
-   * Directed reachability closure (node ids) from an anchor over the given
-   * edge kinds — hierarchy walks (extends/implements up or down) and the
-   * caller-side test-coverage closure. Anchored-first, single query.
-   */
-  async gqlDirectedClosureIds(
-    id: string,
-    direction: 'outgoing' | 'incoming',
-    kinds: EdgeKind[],
-    maxDepth: number
-  ): Promise<string[]> {
-    const pat =
-      direction === 'outgoing'
-        ? `(a:Symbol WHERE a.id = @id)-[e:Ref WHERE e.kind IN UNNEST(@kinds)]->{1,${intLit(maxDepth)}}(n:Symbol)`
-        : `(a:Symbol WHERE a.id = @id)<-[e:Ref WHERE e.kind IN UNNEST(@kinds)]-{1,${intLit(maxDepth)}}(n:Symbol)`;
     const rows = await this.q<{ id: string }>(
-      `GRAPH cg_graph MATCH ANY ${pat} RETURN DISTINCT n.id`,
-      { id, kinds }
-    );
-    return rows.map((r) => r.id);
-  }
-
-  /**
-   * For each given node: its extends/implements supertargets, and for each
-   * such supertype how many implementers it has graph-wide — one relational
-   * join replacing the render stage's per-node polymorphism probes.
-   */
-  async gqlSupertypeImplCounts(
-    ids: string[]
-  ): Promise<Array<{ node: string; supertype: string; implementers: number }>> {
-    if (ids.length === 0) return [];
-    return this.q<{ node: string; supertype: string; implementers: number }>(
-      `SELECT e.id AS node, e.target AS supertype,
-              (SELECT COUNT(*) FROM edges i
-                WHERE i.target = e.target AND i.kind IN ('implements','extends')) AS implementers
-       FROM edges e
-       WHERE e.id IN UNNEST(@ids) AND e.kind IN ('implements','extends')`,
+      `WITH RECURSIVE walk(id, depth) AS (
+         SELECT value, 0 FROM json_each(@ids)
+         UNION
+         SELECT e.target, w.depth + 1 FROM walk w
+           JOIN edges e ON e.id = w.id JOIN nodes n ON n.id = e.target WHERE w.depth < 2
+         UNION
+         SELECT e.id, w.depth + 1 FROM walk w JOIN edges e ON e.target = w.id WHERE w.depth < 2
+       )
+       SELECT DISTINCT id FROM walk`,
       { ids }
     );
+    return rows.map((r) => r.id);
   }
 
   /** Graph-wide implementer/extender counts OF the given nodes (as
@@ -3011,51 +2342,6 @@ ${leg}`, { id }).catch(() => []))
       { ids }
     );
     return new Map(rows.map((r) => [r.node, r.c]));
-  }
-
-  /** Synthesized edges incident to the given node set, with endpoint names —
-   *  one scan replacing per-node caller/callee probes in the synth-links
-   *  section. */
-  async gqlSynthEdges(
-    ids: string[],
-    limit = 64
-  ): Promise<Array<Edge & { sourceName: string; targetName: string }>> {
-    if (ids.length === 0) return [];
-    const rows = await this.q<SpannerEdgeRow & { source_name: string; target_name: string }>(
-      `SELECT e.id AS source, e.target, e.kind, e.line, e.col, e.provenance, e.metadata,
-              src.name AS source_name, tgt.name AS target_name
-       FROM edges e
-       JOIN nodes src ON src.id = e.id
-       JOIN nodes tgt ON tgt.id = e.target
-       WHERE e.provenance = 'heuristic'
-         AND (e.id IN UNNEST(@ids) OR e.target IN UNNEST(@ids))
-         -- Same edge kinds getCallers/getCallees expose: the client-side
-         -- scan this replaces only ever saw caller/callee edges, so widening
-         -- here would surface links the original never reported.
-         AND e.kind IN ('calls', 'references', 'imports', 'instantiates')
-       ORDER BY e.id, e.kind, e.target LIMIT ${intLit(limit)}`,
-      { ids }
-    );
-    return rows.map((r) => ({
-      ...rowToEdge(r),
-      sourceName: r.source_name,
-      targetName: r.target_name,
-    }));
-  }
-
-  /** Which of the given nodes touch at least one synthesized edge — one
-   *  relational scan replacing per-node caller/callee probes. */
-  async gqlHeuristicTouchIds(ids: string[]): Promise<Set<string>> {
-    if (ids.length === 0) return new Set();
-    const rows = await this.q<{ nid: string }>(
-      `SELECT DISTINCT CASE WHEN e.id IN UNNEST(@ids) THEN e.id ELSE e.target END AS nid
-       FROM edges e
-       WHERE (e.id IN UNNEST(@ids) OR e.target IN UNNEST(@ids))
-         AND e.provenance = 'heuristic'
-         AND e.kind IN ('calls', 'references', 'imports', 'instantiates')`,
-      { ids }
-    );
-    return new Set(rows.map((r) => r.nid));
   }
 
   /** Delete refs a resolution pass consumed (they resolved into edges). */

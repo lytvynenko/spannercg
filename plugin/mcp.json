@@ -6,7 +6,8 @@
       "command": "npx",
       "args": [
         "-y",
-        "@google-cloud/spannercg@0.1.19",
+        "--allow-git=root",
+        "github:lytvynenko/spannercg",
         "serve",
         "--mcp"
       ]

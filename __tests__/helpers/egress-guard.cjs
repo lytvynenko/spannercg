@@ -76,7 +76,7 @@ net.Socket.prototype.connect = function (...args) {
       const target = `${first.host}:${first.port}`;
       recordViolation('tcp.connect', target);
       throw new Error(
-        `[EGRESS_GUARD] Forbidden non-loopback TCP connect to ${target} in local Omni mode`
+        `[EGRESS_GUARD] Forbidden non-loopback TCP connect to ${target} in a test`
       );
     }
   } else if (typeof first === 'number') {
@@ -85,7 +85,7 @@ net.Socket.prototype.connect = function (...args) {
       const target = `${maybeHost}:${first}`;
       recordViolation('tcp.connect', target);
       throw new Error(
-        `[EGRESS_GUARD] Forbidden non-loopback TCP connect to ${target} in local Omni mode`
+        `[EGRESS_GUARD] Forbidden non-loopback TCP connect to ${target} in a test`
       );
     }
   }
@@ -96,7 +96,7 @@ const origLookup = dns.lookup;
 dns.lookup = function (hostname, ...rest) {
   if (isForbiddenDnsHost(hostname)) {
     recordViolation('dns.lookup', String(hostname));
-    throw new Error(`[EGRESS_GUARD] Forbidden DNS lookup for "${hostname}" in local Omni mode`);
+    throw new Error(`[EGRESS_GUARD] Forbidden DNS lookup for "${hostname}" in a test`);
   }
   return origLookup.call(this, hostname, ...rest);
 };
@@ -107,7 +107,7 @@ for (const fn of ['resolve', 'resolve4', 'resolve6', 'resolveAny']) {
     dns[fn] = function (hostname, ...rest) {
       if (isForbiddenDnsHost(hostname)) {
         recordViolation(`dns.${fn}`, String(hostname));
-        throw new Error(`[EGRESS_GUARD] Forbidden dns.${fn} for "${hostname}" in local Omni mode`);
+        throw new Error(`[EGRESS_GUARD] Forbidden dns.${fn} for "${hostname}" in a test`);
       }
       return orig.call(this, hostname, ...rest);
     };
@@ -121,7 +121,7 @@ if (dns.promises) {
       dns.promises[fn] = async function (hostname, ...rest) {
         if (isForbiddenDnsHost(hostname)) {
           recordViolation(`dns.promises.${fn}`, String(hostname));
-          throw new Error(`[EGRESS_GUARD] Forbidden dns.promises.${fn} for "${hostname}" in local Omni mode`);
+          throw new Error(`[EGRESS_GUARD] Forbidden dns.promises.${fn} for "${hostname}" in a test`);
         }
         return orig(hostname, ...rest);
       };

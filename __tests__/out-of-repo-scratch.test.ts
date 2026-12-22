@@ -33,7 +33,7 @@ import {
   getDaemonSocketCandidates,
 } from '../src/mcp/daemon-paths';
 import { tryAcquireDaemonLock } from '../src/mcp/daemon';
-import { writeConnectionProfile } from '../src/setup/global-config';
+import { writeGlobalConfig } from '../src/setup/global-config';
 import { writeRepoId } from '../src/db/spanner-config';
 import { resolveWriterTargetSync } from '../src/db/attach-resolver';
 
@@ -120,13 +120,13 @@ describe('out-of-repo ephemeral scratch directory', () => {
       TMPDIR: childTmp,
       TMP: childTmp,
       TEMP: childTmp,
-      SPANNERCG_SPANNER_BACKEND: 'omni',
-      SPANNERCG_SPANNER_ENDPOINT: '127.0.0.1:1',
+      SPANNERCG_URL: 'http://127.0.0.1:1',
+      SPANNERCG_TOKEN: 'unit',
       SPANNERCG_SPANNER_DATABASE: 'cg-test-db',
       SPANNERCG_SKIP_SPANNER_PREFLIGHT: '1',
     });
 
-    // Push must reach the Spanner push stage and fail against closed port 127.0.0.1:1,
+    // Push must reach the push stage and fail against closed port 127.0.0.1:1,
     // proving the full ephemeral index ran (not an early crash/timeout), while leaving
     // zero `.spannercg*` files in `repoDir` and zero `spannercg-scratch-*` in `childTmp`.
     let stderr = '';
@@ -155,9 +155,8 @@ describe('out-of-repo ephemeral scratch directory', () => {
 
     fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const x = 1;\n');
     writeRepoId(repoDir, 'acme/attached-only');
-    writeConnectionProfile(
-      { backend: 'omni', endpoint: '127.0.0.1:1' },
-      { registryDatabase: 'codegraph-registry' },
+    writeGlobalConfig(
+      { url: 'http://127.0.0.1:1', token: 'unit', registryDatabase: 'codegraph-registry' },
       { XDG_CONFIG_HOME: xdgDir, APPDATA: xdgDir },
     );
 
@@ -234,7 +233,7 @@ describe('out-of-repo ephemeral scratch directory', () => {
         stderr = typeof e.stderr === 'string' ? e.stderr : (e.stderr?.toString('utf8') ?? '');
       }
       expect(exitCode).toBe(1);
-      expect(stderr).toMatch(new RegExp(`${cmd} --no-local-state needs a Spanner backend`));
+      expect(stderr).toMatch(new RegExp(`${cmd} --no-local-state needs a configured Worker`));
       expect(stderr).not.toMatch(/deprecated/i);
     }
 
@@ -275,7 +274,7 @@ describe('out-of-repo ephemeral scratch directory', () => {
       }
       expect(exitCode).toBe(1);
       expect(stderr).not.toMatch(/deprecated/i);
-      expect(stderr).toMatch(new RegExp(`${cmd} --no-local-state needs a Spanner backend`));
+      expect(stderr).toMatch(new RegExp(`${cmd} --no-local-state needs a configured Worker`));
     }
     expect(fs.readdirSync(repoDir)).toEqual(['a.ts']);
   }, 60_000);
@@ -288,9 +287,8 @@ describe('out-of-repo ephemeral scratch directory', () => {
 
     fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const answer = 42;\n');
     writeRepoId(repoDir, 'acme/no-local-state-test');
-    writeConnectionProfile(
-      { backend: 'omni', endpoint: '127.0.0.1:1' },
-      { registryDatabase: 'codegraph-registry' },
+    writeGlobalConfig(
+      { url: 'http://127.0.0.1:1', token: 'unit', registryDatabase: 'codegraph-registry' },
       { XDG_CONFIG_HOME: childHome, APPDATA: childHome },
     );
 

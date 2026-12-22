@@ -20,8 +20,7 @@ const NOW = Date.parse('2026-08-21T12:00:00.000Z');
 function fixture(): PortalData {
   return {
     instance: {
-      backend: 'cloud',
-      project: 'acme', instance: 'cg-omni', registryDatabase: 'codegraph-registry',
+      label: 'cg.acme.workers.dev', registryDatabase: 'codegraph-registry',
       edition: null, processingUnits: null, repoCount: 0, totalNodes: 0,
       totalEdges: 0, totalFiles: 0, totalIndexedBytes: 0,
       reposByStatus: { indexing: 0, healthy: 0, stale: 0, failed: 0, never: 0, wedged: 0 },
@@ -48,7 +47,7 @@ describe('startDashboard', () => {
     expect(api.headers.get('content-type')).toContain('application/json');
     const data = await api.json();
     expect(data.generatedAtMs).toBe(NOW);
-    expect(data.instance.instance).toBe('cg-omni');
+    expect(data.instance.label).toBe('cg.acme.workers.dev');
   });
 
   it('404s unknown paths', async () => {

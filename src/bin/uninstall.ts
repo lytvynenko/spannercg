@@ -11,7 +11,7 @@
 /**
  * SpannerCG preuninstall cleanup script
  *
- * Runs automatically when `npm uninstall -g @google-cloud/spannercg`
+ * Runs automatically when `npm uninstall -g spannercg-cloudflare`
  * is called. Loops over every known agent target's `uninstall(loc)`
  * for the global location only — local-location entries live inside
  * project working trees and aren't ours to nuke at npm-uninstall

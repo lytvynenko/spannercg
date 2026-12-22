@@ -73,8 +73,8 @@ describe('chunkByBudget', () => {
     expect(chunkByBudget([], bySize, 10, 100)).toEqual([]);
   });
 
-  it('the roslyn shape: 10,000 groups of ~24KB stay under a 32MiB budget per request', () => {
-    const budget = 32 * 1024 * 1024;
+  it('the roslyn shape: 10,000 groups of ~24KB stay under the default budget per request', () => {
+    const budget = resolveByteBudget({});
     const chunks = chunkByBudget(sized(Array(10_000).fill(24_000)), bySize, 10_000, budget);
     expect(chunks.length).toBeGreaterThan(1); // the old code sent exactly 1 (237MB)
     for (const c of chunks) {
@@ -426,12 +426,12 @@ describe('runBatchWriteChunkWithRetry', () => {
 });
 
 describe('resolveByteBudget', () => {
-  it('defaults to 32MiB and clamps the env override into [4KiB, 95MiB]', () => {
-    expect(resolveByteBudget({})).toBe(32 * 1024 * 1024);
+  it('defaults to 4MiB and clamps the env override into [4KiB, 16MiB]', () => {
+    expect(resolveByteBudget({})).toBe(4 * 1024 * 1024);
     expect(resolveByteBudget({ SPANNERCG_BATCHWRITE_MAX_BYTES: '1048576' })).toBe(1048576);
     expect(resolveByteBudget({ SPANNERCG_BATCHWRITE_MAX_BYTES: '10' })).toBe(4096);
-    expect(resolveByteBudget({ SPANNERCG_BATCHWRITE_MAX_BYTES: String(10 * 1024 * 1024 * 1024) })).toBe(95 * 1024 * 1024);
-    expect(resolveByteBudget({ SPANNERCG_BATCHWRITE_MAX_BYTES: 'garbage' })).toBe(32 * 1024 * 1024);
+    expect(resolveByteBudget({ SPANNERCG_BATCHWRITE_MAX_BYTES: String(10 * 1024 * 1024 * 1024) })).toBe(16 * 1024 * 1024);
+    expect(resolveByteBudget({ SPANNERCG_BATCHWRITE_MAX_BYTES: 'garbage' })).toBe(4 * 1024 * 1024);
   });
 });
 

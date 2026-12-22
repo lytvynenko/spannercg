@@ -29,8 +29,7 @@ import { MCPEngine } from '../src/mcp/engine';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
 
 const ENV_KEYS = [
-  'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_ENDPOINT',
-  'SPANNERCG_SPANNER_INSTANCE', 'SPANNERCG_SPANNER_PROJECT',
+  'SPANNERCG_URL', 'SPANNERCG_TOKEN',
   'SPANNERCG_REGISTRY_DATABASE',
 ] as const;
 
@@ -39,11 +38,9 @@ describe('instance-mode cross-repo router (task #62)', () => {
 
   beforeEach(() => {
     saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
-    // A machine-level Spanner profile (what `spannercg setup` writes), but
-    // pointed at a dead LOCAL endpoint so a registry read fails fast — no
-    // cloud, no ADC, deterministic.
-    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
-    process.env.SPANNERCG_SPANNER_ENDPOINT = '127.0.0.1:1'; // nothing listening → fast fail
+    // A dead local URL, so a registry read fails fast.
+    process.env.SPANNERCG_TOKEN = 'unit';
+    process.env.SPANNERCG_URL = 'http://127.0.0.1:1'; // nothing listening → fast fail
     process.env.SPANNERCG_REGISTRY_DATABASE = 'codegraph-registry';
     __clearAttachCachesForTests();
   });

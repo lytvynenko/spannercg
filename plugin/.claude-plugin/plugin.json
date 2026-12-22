@@ -2,13 +2,13 @@
   "name": "spannercg",
   "displayName": "SpannerCG",
   "version": "0.1.19",
-  "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
+  "description": "Shared code graph on Cloudflare: verbatim source, call paths, and blast radius in one call.",
   "author": {
     "name": "The SpannerCG Authors",
-    "url": "https://github.com/cloudspannerecosystem/spannercg"
+    "url": "https://github.com/lytvynenko/spannercg"
   },
-  "homepage": "https://github.com/cloudspannerecosystem/spannercg#readme",
-  "repository": "https://github.com/cloudspannerecosystem/spannercg",
+  "homepage": "https://github.com/lytvynenko/spannercg#readme",
+  "repository": "https://github.com/lytvynenko/spannercg",
   "license": "MIT",
   "keywords": [
     "spanner",
@@ -21,7 +21,8 @@
       "command": "npx",
       "args": [
         "-y",
-        "@google-cloud/spannercg@0.1.19",
+        "--allow-git=root",
+        "github:lytvynenko/spannercg",
         "serve",
         "--mcp"
       ]

@@ -9,11 +9,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
-- Terraform template for platform teams (`terraform/`, also shipped in the npm package): provisions the shared Spanner Enterprise instance (or validates an existing one), the `codegraph-registry` catalog database, optional pre-created `cg-*` repo databases (with `repo_database_overrides` for colliding names), instance-level IAM for engineers and writers, a keyless CI service account with optional GitHub Actions / GitLab CI Workload Identity Federation, and an optional Cloud Run job + Cloud Scheduler that runs `spannercg sync --ephemeral` for a list of repositories using `@google-cloud/spannercg`. The bundled schema copies are refreshed by `npm run build` and verified by unit tests, and the module ships with mock-provider `terraform test` suites. See [Deploy SpannerCG with Terraform](terraform/README.md).
-
 - Support Node.js 25 and 26+ out of the box and correct the documented Node.js floor to `>=22.13.0`: removed the legacy `<25.0.0` `engines.node` cap and `buildNode25BlockBanner` startup block now that `--liftoff-only` re-exec (`src/extraction/wasm-runtime-flags.ts`) prevents the V8 `turboshaft` WASM Zone OOM across all supported Node releases (tested on Node 22, 24, and 26), with graceful in-process fallback if a future V8 retires `--liftoff-only` (exit code 9). Updated the enforced floor to `22.13.0` (`>=22.13.0`, or `>=23.4.0` on 23.x), matching when the required built-in runtime APIs landed without experimental flags, and simplified the version-floor and incomplete-build startup banners to provide storage-agnostic upgrade instructions.
-
-- First-class local single-machine **Spanner Omni** support (`spannercg setup --backend omni` or choosing **Use local Spanner Omni** in `spannercg setup`): run SpannerCG against a local Spanner Omni Docker container (`localhost:15000`, with `--cpus=4` and `-v spannercg-omni:/spanner`) with zero `gcloud` calls, no Google Cloud project, and no ADC credentials required. Includes a loopback-only endpoint guard (`localhost`, `127.0.0.0/8`, `::1`), a 5-second `/grpc.health.v1.Health/Check` preflight with `NOT_SERVING` container-warmup polling and in-flight health watch so stopped containers fail fast (`< 6s`) with a copy-pastable `docker run` remedy, automatic `RegistryStore.openOrCreate` catalog bootstrap on both Cloud and Omni `setup`, live `RepoRouter` `updatedAt` freshness and `config.json` `mtime` reload in `spannercg serve`, and verified-empty shell retention in `spannercg drop-repo` on Omni for immediate same-name re-indexing.
 
 ### Fixes
 
@@ -23,8 +19,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking Changes
 
-- Removed duplicate `SPANNERCG_REGISTRY_PROJECT`, `SPANNERCG_REGISTRY_INSTANCE`, and `SPANNERCG_REGISTRY_ENDPOINT` environment variables in favor of the single-namespace Layer 1 connection profile (`SPANNERCG_SPANNER_BACKEND`, `SPANNERCG_SPANNER_ENDPOINT`, `SPANNERCG_SPANNER_PROJECT`, `SPANNERCG_SPANNER_INSTANCE`) plus Layer 2 target selectors (`SPANNERCG_SPANNER_DATABASE`, `SPANNERCG_REGISTRY_DATABASE`, `SPANNERCG_REGISTRY_REPO_ID`). Setting any removed `SPANNERCG_REGISTRY_{PROJECT,INSTANCE,ENDPOINT}` variable fails closed with a migration error.
-- Removed Cloud Spanner emulator (`:9010` / `SPANNER_EMULATOR_HOST`) references; local development targets Spanner Omni (`localhost:15000`).
+- Runs on Cloudflare instead of Google Cloud. Graphs live in SQLite-backed Durable Objects behind one Worker (`worker/`), and access is by a read token and a write token. `spannercg setup` and `spannercg connect` take `--url` and a token; `SPANNERCG_URL` and `SPANNERCG_TOKEN` replace the project, instance, endpoint and backend settings. Existing Spanner databases are not migrated: index each repo again.
+- Removed Google sign-in, Spanner Omni and the Terraform template.
+- The npm package is named `spannercg-cloudflare` and installs from GitHub.
 
 ## [0.1.5] - 2026-08-28
 

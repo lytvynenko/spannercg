@@ -7,11 +7,11 @@
  */
 
 /**
- * Local-index → Spanner push (docs/design/spanner-backend.md §3.2).
+ * Local-index → shared-graph push.
  *
  * The spannercg pipeline is LOCAL INDEX, REMOTE SERVE: extraction and
  * resolution always run against the local SQLite engine, and this module
- * pushes the finished graph to the shared Spanner database through the
+ * pushes the finished graph to the shared database through the
  * phase-3 write path. Pushing is therefore a pure data copy of an already
  * CONSISTENT graph — no resolution, no parsing, no ordering hazards beyond
  * the ones storeFileBundles already handles.
@@ -52,10 +52,6 @@ export interface PushResult {
   filesDeleted: number;
   edgesRestored: number;
   unchanged: number;
-  /** Split points pre-created on a fresh-database push (0 = incremental
-   *  push, disabled via SPANNERCG_SPLIT_EVERY=0, or endpoint without
-   *  AddSplitPoints support). */
-  splitPointsAdded: number;
   /** Present only when the fused claimed push also ran the registry stage
    *  (structural copy of RegistryPushResult — kept inline so this module
    *  never imports from src/registry/, which imports computeFingerprint
@@ -72,39 +68,18 @@ export const SPANNER_GRAPH_SCHEMA_VERSION = 1;
  * metadata read; a gRPC NOT_FOUND (code 5) means "no database".
  */
 export async function openOrCreateSpannerStore(cfg: SpannerBackendConfig): Promise<SpannerStore> {
-  const grpcCode = (err: unknown): number | undefined =>
-    (err as { grpcCode?: number }).grpcCode ?? (err as { code?: number }).code;
   const store = SpannerStore.open(cfg);
   try {
     await store.getMetadata('schema_version');
     return store;
   } catch (err) {
-    // The store wraps client failures in SpannerBackendError (grpcCode);
-    // accept the raw client shape too for robustness.
-    if (grpcCode(err) !== 5) throw err; // not NOT_FOUND — auth/network/etc., surface it
-    await store.close().catch(() => undefined);
+    if ((err as { grpcCode?: number }).grpcCode !== 5) throw err; // not NOT_FOUND — auth/network/etc., surface it
   }
-  // Right after `drop-repo` of the same name (the rebuild ritual), the
-  // backend can still be tearing the old database down: a create landing in
-  // that window can vanish with it, and the push then dies mid-flight on
-  // NOT_FOUND. Verify the created database actually answers, retrying the
-  // create a couple of times before giving up.
-  for (let attempt = 0; ; attempt++) {
-    let created: SpannerStore;
-    try {
-      created = await SpannerStore.create(cfg);
-    } catch (err) {
-      if (grpcCode(err) !== 6) throw err; // 6 = ALREADY_EXISTS: an earlier create half-landed
-      created = SpannerStore.open(cfg);
-    }
-    try {
-      await created.getMetadata('schema_version');
-      return created;
-    } catch (err) {
-      await created.close().catch(() => undefined);
-      if (grpcCode(err) !== 5 || attempt >= 2) throw err;
-      await new Promise((r) => setTimeout(r, 750 * (attempt + 1)));
-    }
+  try {
+    return await SpannerStore.create(cfg);
+  } catch (err) {
+    if ((err as { code?: number }).code === 6) return store; // another writer got there first
+    throw err;
   }
 }
 
@@ -203,35 +178,14 @@ function sqliteRowToEdge(r: Record<string, unknown>): Edge {
 }
 
 /**
- * Push the local graph to Spanner. Every BatchWrite mutation group uses only
- * idempotent `upsert`/`deleteRows` mutations and deterministic row keys.
+ * Push the local graph to the shared store. Every write uses only idempotent
+ * `upsert`/`deleteRows` mutations and deterministic row keys.
  */
-/** Stable file→shard assignment (FNV-1a). Every edge's interleave parent is
- *  a node in the SAME file, so a by-file partition never splits a row from
- *  the parent it needs — shards are fully independent. */
-export function shardOfPath(path: string, count: number): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < path.length; i++) {
-    h ^= path.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return (h >>> 0) % count;
-}
-
 export async function pushGraphToSpanner(opts: {
   raw: RawSqlite;
   queries: QueryBuilder;
   store: SpannerStore;
   projectRoot: string;
-  /** Run as one worker of a multi-process push: only files with
-   *  shardOfPath(path, count) === index are pushed/deleted by this process.
-   *  A single Node process tops out well below a large instance's write
-   *  capacity (one core does all SQLite reads, row mapping, and proto
-   *  serialization) — N workers with disjoint by-file shards scale the
-   *  client. Worker 0 keeps the singleton duties (pre-split, metadata
-   *  stamp); the driver must run workers concurrently and treat the push
-   *  as complete only when ALL workers succeed. */
-  shard?: { index: number; count: number };
   /** Fence/liveness hook, called before each slab's writes (registry §4.3:
    *  slab-granular for the graph path — the residual window is closed by
    *  takeover healing, not prevention). */
@@ -244,10 +198,7 @@ export async function pushGraphToSpanner(opts: {
   /** Explicit override for whether to store source bodies in `file_contents`. */
   storeSource?: boolean;
 }): Promise<PushResult> {
-  const { raw, queries, store, projectRoot, shard, beforeSlab, storeSource } = opts;
-  const isSingleton = !shard || shard.index === 0; // pre-split + metadata owner
-  const inMyShard = (path: string): boolean =>
-    !shard || shardOfPath(path, shard.count) === shard.index;
+  const { raw, queries, store, projectRoot, beforeSlab, storeSource } = opts;
 
   // Stage timing lines (CLI-only path): the tier report showed a flat
   // ~6.5-min floor for a 5-slab push — attribute it instead of guessing.
@@ -258,8 +209,8 @@ export async function pushGraphToSpanner(opts: {
   const changedSet = new Set(allChanged);
 
   if (allChanged.length === 0 && removed.length === 0) {
-    if (isSingleton) await stampMetadata(store, queries, projectRoot, [], { storeSource });
-    return { filesPushed: 0, filesDeleted: removed.length, edgesRestored: 0, unchanged, splitPointsAdded: 0 };
+    await stampMetadata(store, queries, projectRoot, [], { storeSource });
+    return { filesPushed: 0, filesDeleted: removed.length, edgesRestored: 0, unchanged };
   }
 
   // 1. Drop stale remote state for changed + removed files whenever the remote
@@ -274,17 +225,17 @@ export async function pushGraphToSpanner(opts: {
     (typeof store.hasAnyGraphRows === 'function' ? await store.hasAnyGraphRows() : false);
   let toDelete: string[] = [];
   if (hasRemoteData) {
-    const myReceiptedChanged = allChanged.filter((p) => remoteByPath.has(p) && inMyShard(p));
-    const myUnreceiptedChanged = allChanged.filter((p) => !remoteByPath.has(p) && inMyShard(p));
+    const receiptedChanged = allChanged.filter((p) => remoteByPath.has(p));
+    const unreceiptedChanged = allChanged.filter((p) => !remoteByPath.has(p));
     const tProbe = Date.now();
     const orphanUnreceipted =
-      myUnreceiptedChanged.length > 0 && typeof store.filterPathsWithRemoteNodes === 'function'
-        ? await store.filterPathsWithRemoteNodes(myUnreceiptedChanged)
+      unreceiptedChanged.length > 0 && typeof store.filterPathsWithRemoteNodes === 'function'
+        ? await store.filterPathsWithRemoteNodes(unreceiptedChanged)
         : [];
-    if (myUnreceiptedChanged.length > 0) {
-      tlog(`[push-timing] orphan node probe: ${orphanUnreceipted.length}/${myUnreceiptedChanged.length} unreceipted files had remote nodes in ${Date.now() - tProbe}ms`);
+    if (unreceiptedChanged.length > 0) {
+      tlog(`[push-timing] orphan node probe: ${orphanUnreceipted.length}/${unreceiptedChanged.length} unreceipted files had remote nodes in ${Date.now() - tProbe}ms`);
     }
-    toDelete = [...new Set([...myReceiptedChanged, ...orphanUnreceipted, ...removed.filter(inMyShard)])];
+    toDelete = [...new Set([...receiptedChanged, ...orphanUnreceipted, ...removed])];
   }
   const tDelete = Date.now();
   if (toDelete.length > 0) {
@@ -296,10 +247,6 @@ export async function pushGraphToSpanner(opts: {
     await store.deleteFiles(toDelete);
     tlog(`[push-timing] ${toDelete.length} outdated files removed in ${Date.now() - tDelete}ms`);
   }
-  // Sharded workers slab-iterate only their files; changedSet stays GLOBAL —
-  // the restore pass must not treat another shard's re-pushed file as an
-  // unchanged edge owner.
-  const myChanged = shard ? allChanged.filter(inMyShard) : allChanged;
 
   // 2. Push the changed files' bundles — raw content hash plus the
   //    derivation parts as their own columns, and the file's unresolved
@@ -310,38 +257,16 @@ export async function pushGraphToSpanner(opts: {
   //    groups was O(graph) memory (a mega-repo push GC-thrashed a 12GB heap
   //    and stalled ~5 minutes building 3.5M groups before the first byte hit
   //    the wire). Per-slab staging is safe: an edge row requires only its
-  //    interleave PARENT (the source node), which always travels in the same
+  //    source node, which always travels in the same
   //    slab as its file; targets are NOT-ENFORCED keys. A slab's files rows
   //    (the fingerprint markers) land only after that slab's data — so a
   //    crash mid-push re-diffs to exactly the unpushed remainder.
   const changedNodeIds = new Set<string>();
   const trackChangedNodes = hasRemoteData; // only non-fresh pushes delete + restore incoming edges
 
-  // Fresh-database pushes pre-split `nodes` before the first write (Spanner
-  // guide: "manage split points"): a new table is one split, so the whole
-  // load initially hammers a single server. Every Nth node id (ascending)
-  // becomes a split boundary — and edges ride along, interleaved in their
-  // source node, so this spreads ~all graph rows. SQLite's BINARY text
-  // order is bytewise, matching Spanner's STRING sort, so sampled ids are
-  // valid ascending boundaries. Advisory by design: local endpoints may not
-  // implement AddSplitPoints, and skipping costs only warm-up time.
-  let splitPointsAdded = 0;
-  const splitEvery = Math.floor(Number(process.env.SPANNERCG_SPLIT_EVERY ?? 500000));
-  if (!trackChangedNodes && splitEvery > 0 && isSingleton) {
-    try {
-      const sampled = raw
-        .prepare(
-          'SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn, COUNT(*) OVER () AS total FROM nodes) WHERE rn % ? = 0 AND rn < total'
-        )
-        .all(splitEvery) as Array<{ id: string }>;
-      splitPointsAdded = await store.addSplitPoints('nodes', sampled.map((r) => [r.id]));
-    } catch {
-      // Advisory: proceed unsplit rather than fail the push.
-    }
-  }
   const tSlabs = Date.now();
-  await pushFileSlabs(raw, store, myChanged, diff, trackChangedNodes ? changedNodeIds : undefined, beforeSlab);
-  tlog(`[push-timing] ${myChanged.length} changed files uploaded in ${Date.now() - tSlabs}ms`);
+  await pushFileSlabs(raw, store, allChanged, diff, trackChangedNodes ? changedNodeIds : undefined, beforeSlab);
+  tlog(`[push-timing] ${allChanged.length} changed files uploaded in ${Date.now() - tSlabs}ms`);
 
   // 2b. Store source bodies for the changed files (E3 / task #54) when opted in
   //     so a consumer with NO local checkout can still read code. Runs per-shard,
@@ -351,7 +276,7 @@ export async function pushGraphToSpanner(opts: {
   //     small, task #50); hash-verify against the authoritative content hash
   //     and skip on mismatch (a mid-edit race) rather than store a lie.
   const tBodies = Date.now();
-  await pushFileContents(store, projectRoot, myChanged, diff.localByPath, { storeSource });
+  await pushFileContents(store, projectRoot, allChanged, diff.localByPath, { storeSource });
   tlog(`[push-timing] source bodies stored in ${Date.now() - tBodies}ms`);
 
   // 3. Restore cross-file edges INTO the changed files from UNCHANGED files
@@ -367,22 +292,16 @@ export async function pushGraphToSpanner(opts: {
   }
 
   // 4. Freshness + provenance stamp; the re-binding dirty-set has shipped.
-  //    Shard workers > 0 skip both — the dirty-set is only clear once ALL
-  //    shards land, and the stamp values are identical across workers.
-  if (isSingleton) {
-    try { queries.setMetadata('push_dirty_files', '[]'); } catch { /* advisory */ }
-    await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], { storeSource });
-  }
+  try { queries.setMetadata('push_dirty_files', '[]'); } catch { /* advisory */ }
+  await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], { storeSource });
 
   // filesDeleted reports files REMOVED FROM DISK — a user fact. Changed
   // files' stale remote copies (also in toDelete) are internal bookkeeping
   // and made a plain edit read as "removed 1 file" in the summary.
-  return { filesPushed: myChanged.length, filesDeleted: removed.filter(inMyShard).length, edgesRestored, unchanged, splitPointsAdded };
+  return { filesPushed: allChanged.length, filesDeleted: removed.length, edgesRestored, unchanged };
 }
 
-/** Everything the push decides from, computed once. Shared by the
- *  single-process push and the multi-process orchestrator (whose workers
- *  receive explicit path lists and must NOT re-diff per bucket). */
+/** Everything the push decides from, computed once. Callers that already have it pass it in. */
 export interface PushDiff {
   localByPath: Map<string, FileRecord>;
   scipHashByPath: Map<string, string>;
@@ -423,8 +342,7 @@ export function computeFingerprint(
 }
 
 /** The LOCAL-side inputs of the diff — everything a slab push needs to
- *  build bundles. Multi-process workers rebuild this from their own SQLite
- *  handle (cheap, no remote round trip) instead of receiving it over IPC. */
+ *  build bundles. */
 export function localSlabContext(
   raw: RawSqlite,
   queries: QueryBuilder
@@ -486,9 +404,7 @@ export async function computePushDiff(
  * reads (a full-scan-per-slab predecessor was quadratic: minutes of
  * sqlite3VdbeExec before the first byte reached the wire); bounded memory —
  * a slab's files rows (the fingerprint markers) land only after that slab's
- * data, so a crash re-diffs to exactly the unpushed remainder. Used by the
- * single-process push and by multi-process workers pushing bucket path
- * lists.
+ * data, so a crash re-diffs to exactly the unpushed remainder.
  */
 export async function pushFileSlabs(
   raw: RawSqlite,
@@ -532,7 +448,7 @@ export async function pushFileSlabs(
 
 /** Cap on a single stored source body (bytes of UTF-8). Extraction already
  *  refuses files > 1 MB, so a body reaching here is ≤1 MB; this is a
- *  defensive second ceiling (Spanner STRING(MAX) tops out ~2.5 MB) — an
+ *  defensive second ceiling — an
  *  over-cap file simply stores no body and reads fall back to as-built/disk. */
 const MAX_STORED_CONTENT_BYTES = Math.max(
   0,
@@ -586,8 +502,7 @@ export async function pushFileContents(
 
 /** Restore cross-file edges INTO the changed files from UNCHANGED files
  *  (deleteFiles removed them; the unchanged owners were not re-pushed).
- *  `changedSet` must be the GLOBAL changed set even under sharding — a
- *  concurrently re-pushed file is never an "unchanged" edge owner. */
+ */
 export async function restoreIncomingEdges(
   raw: RawSqlite,
   store: SpannerStore,
@@ -634,7 +549,7 @@ export async function restoreIncomingEdges(
     for (const r of rows) {
       if (changedSet.has(r.source_file_path as string)) continue;
       // Keep the alias: sqliteRowToEdge carries it into Edge.sourceFilePath,
-      // which the Spanner edge row now requires (NOT NULL denormalization).
+      // which the remote edge row requires (NOT NULL denormalization).
       incoming.push(sqliteRowToEdge(r));
     }
   }
@@ -670,7 +585,7 @@ export async function stampMetadata(
   // per-stage [push-timing] lines summed to ~7s of a 2m56s window). The
   // per-file counts are now maintained INCREMENTALLY in file_edge_stats:
   // absolute recomputes for exactly the push diff's changed ∪ removed set
-  // (the completeness of which Spanner's own diff already depends on),
+  // (the completeness of which the push diff already depends on),
   // seeded once when the table is empty, sample-verified every push, and
   // rebuilt loudly on any mismatch. Callers with no diff (unknown change
   // set) trigger a full rebuild — correct, just slow once.

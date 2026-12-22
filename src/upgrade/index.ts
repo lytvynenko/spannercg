@@ -16,7 +16,7 @@
  *     canonical installer script (single source of truth) so the download /
  *     version-resolution / PATH logic never drifts between first-install and
  *     upgrade.
- *   - **npm** — installed via `npm i -g @google-cloud/spannercg`. Upgrading
+ *   - **npm** — installed from this repo via `npm i -g --allow-git=root github:…`. Upgrading
  *     shells out to npm.
  *   - **npx** — ephemeral; nothing to upgrade (next `npx` fetches latest).
  *   - **source** — a git checkout running its own `dist/`; `git pull` + rebuild.
@@ -38,8 +38,12 @@ import * as https from 'https';
 import { spawnSync } from 'child_process';
 import { ansiColorsEnabled } from '../ui/color';
 
-export const REPO = 'cloudspannerecosystem/spannercg';
-export const NPM_PACKAGE = '@google-cloud/spannercg';
+export const REPO = 'lytvynenko/spannercg';
+export const NPM_PACKAGE = 'spannercg-cloudflare';
+/** Installs come from the repo: the package is not on the npm registry, so its
+ *  bare name must never be handed to `npm install`. */
+/** npm 12 fetches from git only when the command allows it: `--allow-git=root`. */
+export const NPM_SPEC = `github:${REPO}`;
 const RAW_BASE = `https://raw.githubusercontent.com/${REPO}/main`;
 export const INSTALL_SH_URL = `${RAW_BASE}/install.sh`;
 
@@ -274,7 +278,7 @@ export async function resolveLatestVersion(repo = REPO, timeoutMs = 12000): Prom
     /* fall through to error */
   }
   throw new Error(
-    'could not resolve the latest version from GitHub. Check your network, or pin a version: `spannercg upgrade <version>`.'
+    'could not find a published release on GitHub. Check that the project has one and that you are online, or pin a version: `spannercg upgrade <version>`.'
   );
 }
 
@@ -375,13 +379,11 @@ export async function runUpgrade(opts: UpgradeOptions, deps: UpgradeDeps): Promi
         : upgradeUnixBundle(method, opts.version ? latest : undefined, deps));
       break;
     case 'npm':
-      // npm version specs have no leading "v" (`@0.9.8`, not `@v0.9.8` — the
-      // latter resolves as a nonexistent dist-tag).
-      code = await upgradeNpm(method, opts.version ? stripV(latest) : 'latest', deps);
+      code = await upgradeNpm(method, latest, deps);
       break;
     case 'npx':
       deps.log(c.green('npx always runs the latest version on demand — nothing to upgrade.'));
-      deps.log(c.dim(`Force a fresh fetch with: npx ${NPM_PACKAGE}@latest`));
+      deps.log(c.dim(`Force a fresh fetch with: npx --allow-git=root ${NPM_SPEC}`));
       return 0;
     case 'source':
       deps.warn(`Running from a source checkout at ${method.root}.`);
@@ -638,12 +640,12 @@ export function npmInvocation(platform: NodeJS.Platform, npmArgs: string[]): { c
 
 function upgradeNpm(
   method: Extract<InstallMethod, { kind: 'npm' }>,
-  versionSpec: string,
+  tag: string,
   deps: UpgradeDeps
 ): number {
   const args = method.scope === 'global'
-    ? ['install', '-g', `${NPM_PACKAGE}@${versionSpec}`]
-    : ['install', `${NPM_PACKAGE}@${versionSpec}`];
+    ? ['install', '-g', '--allow-git=root', `${NPM_SPEC}#${tag}`]
+    : ['install', '--allow-git=root', `${NPM_SPEC}#${tag}`];
   deps.log(c.dim(`Running: npm ${args.join(' ')}`));
   const inv = npmInvocation(deps.platform, args);
   const code = deps.run(inv.cmd, inv.args, process.env);

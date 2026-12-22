@@ -9,6 +9,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
+import { NPM_SPEC } from '../src/upgrade';
 import {
   SERVER_INSTRUCTIONS,
   SERVER_INSTRUCTIONS_NO_ROOT_INDEX,
@@ -51,7 +52,7 @@ function parseSkillFrontmatter(raw: string): Record<string, string> {
 describe('agent plugin manifests and assets (plugin/)', () => {
   const pkg = readJson('package.json');
   const expectedVersion: string = pkg.version;
-  const expectedPkgRef = `${pkg.name}@${expectedVersion}`;
+  const expectedPkgRef = NPM_SPEC;
 
   it('keeps all plugin manifest versions synchronized with package.json', () => {
     const manifests = [
@@ -70,7 +71,7 @@ describe('agent plugin manifests and assets (plugin/)', () => {
     }
   });
 
-  it('pins npx launches to the exact package.json version across all MCP configs', () => {
+  it('launches this repo, never a registry package of the same name, across all MCP configs', () => {
     const mcpSpecs: Array<{ file: string; getServer: (d: Record<string, any>) => any; expectType?: string }> = [
       { file: 'plugin/mcp.json', getServer: (d) => d.mcpServers?.spannercg, expectType: 'stdio' },
       { file: 'plugin/mcp_config.json', getServer: (d) => d.mcpServers?.spannercg },
@@ -83,7 +84,7 @@ describe('agent plugin manifests and assets (plugin/)', () => {
       const server = getServer(readJson(file));
       expect(server, `${file}: missing mcpServers.spannercg`).toBeDefined();
       expect(server.command, `${file}: command`).toBe('npx');
-      expect(server.args, `${file}: args`).toEqual(['-y', expectedPkgRef, 'serve', '--mcp']);
+      expect(server.args, `${file}: args`).toEqual(['-y', '--allow-git=root', expectedPkgRef, 'serve', '--mcp']);
       if (expectType) {
         expect(server.type, `${file}: type`).toBe(expectType);
       }
@@ -210,7 +211,7 @@ describe('agent plugin manifests and assets (plugin/)', () => {
       expect(fm.description.length).toBeLessThanOrEqual(1024);
     }
 
-    // Setup skill references the pinned package version
+    // Setup skill references the package
     expect(readText('plugin/skills/spannercg-setup/SKILL.md')).toContain(expectedPkgRef);
 
     // Always-on Antigravity rule & Gemini context file stay conditional and concise

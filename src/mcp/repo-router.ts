@@ -7,7 +7,7 @@
  */
 
 /**
- * RepoRouter — serves any repo indexed on the Spanner instance by NAME
+ * RepoRouter — serves any repo indexed on the shared instance by NAME
  * (E3 / task #54, CUJ-B/C). Given a registry, it lists the served repos,
  * resolves a caller's short name to one of them, and opens a read-only
  * SpannerCG bound to that repo's graph database (no checkout required — bodies
@@ -28,12 +28,7 @@ import * as path from 'path';
 import type { CodeGraph } from '../index';
 import type { RegistryBackendConfig, SpannerBackendConfig } from '../db/spanner-config';
 import type { RegistryRepoRow } from '../registry/registry-store';
-import {
-  formatSpannerBackendLabel,
-  fromConnectionProfile,
-  isOmniConfig,
-  toConnectionProfile,
-} from '../db/connection-profile';
+import { formatSpannerBackendLabel } from '../db/connection-profile';
 
 export interface RepoRouterDeps {
   listRepos?: () => Promise<RegistryRepoRow[]>;
@@ -125,7 +120,7 @@ export class RepoRouter {
   private opening = new Map<string, Promise<CodeGraph>>();
   private closed = false;
 
-  /** @param reg registry coordinates (instance + optional project/db/endpoint).
+  /** @param reg registry coordinates (URL, token, optional database).
    *  Only COORDS — a committed `registry` block's `repoId` rides along
    *  harmlessly, and the machine-config path (engineer-attach, CUJ J3) has no
    *  repoId at all: the router serves the whole instance, not one repo. */
@@ -134,9 +129,9 @@ export class RepoRouter {
     private readonly deps?: RepoRouterDeps
   ) {}
 
-  /** The instance the router serves, for display (`omni @ <endpoint>` on Omni). */
+  /** The instance the router serves, for display. */
   get instanceLabel(): string {
-    return isOmniConfig(this.reg) ? formatSpannerBackendLabel(this.reg) : this.reg.instance;
+    return formatSpannerBackendLabel(this.reg);
   }
 
   /** Kick off a background list fetch so the served-repo list is warm by the
@@ -184,7 +179,7 @@ export class RepoRouter {
         this.listCache = { at: nowMs(), repos };
         return repos;
       } catch (err) {
-        if (this.listCache && !isOmniConfig(this.reg)) return this.listCache.repos;
+        if (this.listCache) return this.listCache.repos;
         throw new RegistryUnavailableError(
           `The shared instance's registry (${this.instanceLabel}) is unreachable right now: ${err instanceof Error ? err.message : String(err)}`
         );
@@ -192,10 +187,7 @@ export class RepoRouter {
     }
 
     const { RegistryStore } = await import('../registry/registry-store');
-    const store = RegistryStore.open({
-      ...fromConnectionProfile(toConnectionProfile(this.reg)),
-      database: this.reg.database,
-    });
+    const store = RegistryStore.open(this.reg);
     try {
       // Bound the read so an unreachable registry fails fast instead of hanging
       // the whole tool call for the Spanner RPC deadline.
@@ -210,10 +202,8 @@ export class RepoRouter {
       this.listCache = { at: nowMs(), repos };
       return repos;
     } catch (err) {
-      // Serve a stale cache if we have one on Cloud (a transient blip shouldn't
-      // drop cross-repo); on local Spanner Omni, a stopped local container must
-      // surface immediately rather than masking the outage behind a stale cache.
-      if (this.listCache && !isOmniConfig(this.reg)) return this.listCache.repos;
+      // Serve a stale cache if we have one: a transient blip shouldn't drop cross-repo.
+      if (this.listCache) return this.listCache.repos;
       throw new RegistryUnavailableError(
         `The shared instance's registry (${this.instanceLabel}) is unreachable right now: ${err instanceof Error ? err.message : String(err)}`
       );
@@ -258,7 +248,8 @@ export class RepoRouter {
 
     this.evictIdle();
     const cfg: SpannerBackendConfig = {
-      ...fromConnectionProfile(toConnectionProfile(this.reg)),
+      url: this.reg.url,
+      token: this.reg.token,
       database: repo.graphDatabase,
     };
     const displayRoot = path.join(

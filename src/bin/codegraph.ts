@@ -47,7 +47,6 @@ try {
 } catch { /* cache is best-effort */ }
 
 import { Command, Option } from 'commander';
-import { CANCEL as SETUP_CANCEL, type Prompter as SetupPrompter } from '../setup/prompter';
 import * as crypto from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
@@ -84,7 +83,7 @@ async function loadCodeGraph(): Promise<typeof import('../index')> {
     console.error(`${red}${getGlyphs().err}${reset} Failed to load SpannerCG modules.`);
     console.error(`\n  Node: ${process.version}  Platform: ${process.platform} ${process.arch}`);
     console.error(`\n  Error: ${msg}`);
-    console.error('\n  Try reinstalling with: npm install -g @google-cloud/spannercg\n');
+    console.error('\n  Try reinstalling with: npm install -g --allow-git=root github:lytvynenko/spannercg\n');
     process.exit(1);
   }
 }
@@ -223,7 +222,7 @@ const chalk = {
 
 program
   .name('spannercg')
-  .description('Code intelligence and knowledge graph for any codebase, served from Google Cloud Spanner')
+  .description('Code intelligence and knowledge graph for any codebase, served from Cloudflare')
   .version(packageJson.version)
   // Parsed manually before commander runs (any argv position works); declared
   // here so they show up in --help. NO_COLOR / FORCE_COLOR env vars are also
@@ -644,7 +643,7 @@ function activateEphemeralScratch(projectPath: string): { scratch: string; clean
  */
 /**
  * The stateless default (task #25, user-approved after the level-2 perf
- * validation): an ENV-PINNED backend (`SPANNERCG_SPANNER_*` — the CI-writer
+ * validation): an ENV-PINNED backend (`SPANNERCG_URL`, `SPANNERCG_TOKEN` and `SPANNERCG_SPANNER_DATABASE` — the CI-writer
  * signature) with NO initialized local .spannercg/ defaults index/sync to
  * `--no-local-state` mode, no flag needed. A repo with a local workbench
  * keeps it. Machine-config coordinates alone never trigger this — an
@@ -710,10 +709,7 @@ async function pushToSpannerIfConfigured(
   } catch (err) {
     let msg = err instanceof Error ? err.message : String(err);
     const code = (err as { grpcCode?: number; code?: number }).grpcCode ?? (err as { code?: number }).code;
-    // Expired/absent Google Cloud sign-in (incl. org reauth `invalid_rapt`)
-    // arrives as an opaque "Getting metadata from plugin failed" blob with no
-    // gRPC code — map it to the one command that fixes it. A write deadline
-    // (wedged backend) likewise deserves the plain-language story.
+    // Token problems and write deadlines get the plain-language story.
     const { authErrorHint } = await import('../db/spanner-preflight');
     const authHint = authErrorHint(err);
     if (authHint) {
@@ -732,7 +728,7 @@ async function pushToSpannerIfConfigured(
       // workspace is deleted on exit, so the push IS the deliverable — a soft
       // warn here reported success while nothing persisted anywhere.
       clack.log.error(
-        `Spanner push failed — running with --no-local-state discards the temporary scratch workspace on exit, so the graph was NOT persisted anywhere: ${msg}`
+        `Publishing failed — running with --no-local-state discards the temporary scratch workspace on exit, so the graph was NOT persisted anywhere: ${msg}`
       );
       process.exitCode = 1;
     } else if (isScipGuardError(err)) {
@@ -759,219 +755,75 @@ async function pushToSpannerIfConfigured(
 // Commands
 // =============================================================================
 
-/**
- * The engineer connect flow (CUJ J3): point THIS machine at an existing shared
- * instance, verify read access, and wire the agents. Provisions nothing.
- * Shared by `spannercg connect` (the dedicated engineer verb) and `setup`'s
- * "Connect" mode, so both entry points behave identically.
- */
-async function runConnectFlow(opts: {
-  reconfigure?: boolean;
-  project?: string;
-  instance?: string;
-  registryDatabase?: string;
-  nonInteractive?: boolean;
-}): Promise<void> {
+/** `spannercg setup` and `spannercg connect`: see setup/engineer.ts. */
+async function runConnectFlow(
+  mode: 'setup' | 'connect',
+  opts: { reconfigure?: boolean; url?: string; registryDb?: string }
+): Promise<void> {
   const clack = await importESM('@clack/prompts');
-  const { Gcloud } = await import('../setup/gcloud');
   const { readGlobalConfig, writeGlobalConfig } = await import('../setup/global-config');
-  const { runEngineerSetup, probeRegistry, ENGINEER_CANCEL } = await import('../setup/engineer');
-  const gcloud = new Gcloud();
-  const result = await runEngineerSetup({
-    prompt: {
-      intro: (m: string) => clack.intro(m),
-      outro: (m: string) => clack.outro(m),
-      info: (m: string) => clack.log.info(m),
-      error: (m: string) => clack.log.error(m),
-      text: async (o): Promise<string | symbol> => {
-        const v = await clack.text(o);
-        return clack.isCancel(v) ? ENGINEER_CANCEL : (v as string);
+  const { runEngineerSetup, probeRegistry, bootstrapRegistry, ENGINEER_CANCEL } = await import('../setup/engineer');
+  try {
+    const result = await runEngineerSetup({
+      mode,
+      prompt: {
+        intro: (m: string) => clack.intro(m),
+        outro: (m: string) => clack.outro(m),
+        info: (m: string) => clack.log.info(m),
+        error: (m: string) => clack.log.error(m),
+        text: async (o): Promise<string | symbol> => {
+          const v = await clack.text(o);
+          return clack.isCancel(v) ? ENGINEER_CANCEL : (v as string);
+        },
+        password: async (o): Promise<string | symbol> => {
+          const v = await clack.password(o);
+          return clack.isCancel(v) ? ENGINEER_CANCEL : (v as string);
+        },
+        confirm: async (o): Promise<boolean | symbol> => {
+          const v = await clack.confirm(o);
+          return clack.isCancel(v) ? ENGINEER_CANCEL : (v as boolean);
+        },
+        task: async (start, work) => {
+          const s = clack.spinner();
+          s.start(start);
+          try { return await work(); } finally { s.stop(); }
+        },
       },
-      confirm: async (o): Promise<boolean | symbol> => {
-        const v = await clack.confirm(o);
-        return clack.isCancel(v) ? ENGINEER_CANCEL : (v as boolean);
+      readConfig: () => readGlobalConfig(),
+      writeConfig: (c) => writeGlobalConfig(c),
+      probe: mode === 'setup' ? (coords) => bootstrapRegistry(coords) : (coords) => probeRegistry(coords),
+      installAgents: async () => {
+        const { runInstaller } = await import('../installer');
+        await runInstaller();
       },
-      task: async (start, work) => {
-        const s = clack.spinner();
-        s.start(start);
-        try { return await work(); } finally { s.stop(); }
-      },
-    },
-    readConfig: () => readGlobalConfig(),
-    writeConfig: (c) => writeGlobalConfig(c),
-    activeAccounts: () => gcloud.activeAccounts(),
-    probe: (coords) => probeRegistry(coords),
-    installAgents: async () => {
-      const { runInstaller } = await import('../installer');
-      await runInstaller();
-    },
-    reconfigure: opts.reconfigure,
-    project: opts.project,
-    instance: opts.instance,
-    registryDatabase: opts.registryDatabase,
-    nonInteractive: opts.nonInteractive,
-  });
-  if (result.status === 'auth-required' || result.status === 'probe-failed') process.exitCode = 1;
+      reconfigure: opts.reconfigure,
+      url: opts.url,
+      token: process.env.SPANNERCG_TOKEN,
+      registryDatabase: opts.registryDb,
+      nonInteractive: !process.stdin.isTTY,
+    });
+    if (result.status === 'missing-input' || result.status === 'probe-failed') process.exitCode = 1;
+  } catch (err) {
+    error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
 }
 
-/**
- * spannercg connect — engineer entry point (CUJ J3). Jumps straight into the
- * connect flow: record the shared instance's coordinates on this machine,
- * verify read access, and install into agents. The platform-side `setup`
- * wizard still offers the same flow behind its "Connect" mode.
- */
 program
   .command('connect')
   .description('Connect this machine to your team’s shared instance (read-only) and wire up your agents')
   .option('--reconfigure', 'Re-ask for the connection settings even when this machine is already configured')
-  .option('--project <id>', 'Google Cloud project id')
-  .option('--instance <id>', 'Google Cloud Spanner instance id')
+  .option('--url <url>', 'URL of your team’s SpannerCG Worker (the token is asked for, or read from SPANNERCG_TOKEN)')
   .option('--registry-db <name>', 'Catalog database name (default: codegraph-registry)')
-  .action(async (opts: { reconfigure?: boolean; project?: string; instance?: string; registryDb?: string }) => {
-    await runConnectFlow({
-      reconfigure: opts.reconfigure,
-      project: opts.project,
-      instance: opts.instance,
-      registryDatabase: opts.registryDb,
-      nonInteractive: Boolean((opts.project && opts.instance) || !process.stdin.isTTY),
-    });
-  });
+  .action((opts: { reconfigure?: boolean; url?: string; registryDb?: string }) => runConnectFlow('connect', opts));
 
-/**
- * spannercg setup — L0 platform onboarding wizard (project → Enterprise
- * Spanner instance → cached coordinates) or local Spanner Omni setup.
- * Creates no repo and indexes nothing.
- */
 program
   .command('setup')
-  .description('Guided setup of the codebase-knowledge backend (Google Cloud Spanner or local Spanner Omni)')
+  .description('Set up the shared instance on a Worker you deployed, with its write token')
   .option('--reconfigure', 'Re-ask for the connection settings even when this machine is already configured')
-  .option('--backend <backend>', 'Backend kind: "cloud" or "omni"')
-  .option('--endpoint <host:port>', 'Local Spanner Omni loopback endpoint (e.g. localhost:15000)')
-  .option('--project <id>', 'Google Cloud project id (for --backend cloud)')
-  .option('--instance <id>', 'Google Cloud Spanner instance id (for --backend cloud)')
+  .option('--url <url>', 'URL of the SpannerCG Worker (the token is asked for, or read from SPANNERCG_TOKEN)')
   .option('--registry-db <name>', 'Catalog database name (default: codegraph-registry)')
-  .option('--provision', 'Create or verify a Google Cloud Spanner Enterprise instance')
-  .action(async (opts: {
-    reconfigure?: boolean;
-    backend?: string;
-    endpoint?: string;
-    project?: string;
-    instance?: string;
-    registryDb?: string;
-    provision?: boolean;
-  }) => {
-    const { validateSetupFlags, runOmniSetup } = await import('../setup/omni');
-    const validated = validateSetupFlags(opts);
-    if (!validated.ok) {
-      error(validated.error);
-      process.exitCode = 1;
-      return;
-    }
-
-    const clack = await importESM('@clack/prompts');
-    const { Gcloud } = await import('../setup/gcloud');
-    const { runSetup } = await import('../setup/wizard');
-    const { readGlobalConfig, writeGlobalConfig, writeConnectionProfile, resolveGlobalDefault } = await import('../setup/global-config');
-
-    // Adapt clack to the wizard's minimal Prompter, mapping clack's cancel
-    // sentinel to the wizard's CANCEL.
-    const prompt: SetupPrompter = {
-      intro: (m: string) => clack.intro(m),
-      outro: (m: string) => clack.outro(m),
-      note: (m: string, title?: string) => clack.note(m, title),
-      info: (m: string) => clack.log.info(m),
-      error: (m: string) => clack.log.error(m),
-      select: async (sOpts: { message: string; options: Array<{ value: string; label: string; hint?: string }> }) => {
-        const v = await clack.select(sOpts as never);
-        return clack.isCancel(v) ? SETUP_CANCEL : (v as string);
-      },
-      text: async (tOpts: { message: string; initialValue?: string; placeholder?: string }) => {
-        const v = await clack.text(tOpts);
-        return clack.isCancel(v) ? SETUP_CANCEL : (v as string);
-      },
-      confirm: async (cOpts: { message: string; initialValue?: boolean }) => {
-        const v = await clack.confirm(cOpts);
-        return clack.isCancel(v) ? SETUP_CANCEL : (v as boolean);
-      },
-      task: async <T,>(start: string, work: () => Promise<T>): Promise<T> => {
-        const s = clack.spinner();
-        s.start(start);
-        try { return await work(); } finally { s.stop(); }
-      },
-    };
-
-    let mode = validated.mode;
-    if (!mode) {
-      // Three audiences, one command:
-      //  - connect:   engineer connecting to an existing shared Cloud Spanner instance
-      //  - provision: platform team creating/verifying a Cloud Spanner Enterprise instance
-      //  - omni:      developer running local Spanner Omni in Docker on this machine
-      const picked = await clack.select({
-        message: 'What do you want to do?',
-        options: [
-          { value: 'connect', label: 'Connect this machine to my team’s shared instance', hint: 'engineer — read the shared graphs, no provisioning' },
-          { value: 'provision', label: 'Provision or manage the shared instance', hint: 'platform team — create/verify the Spanner instance' },
-          { value: 'omni', label: 'Use local Spanner Omni (Docker on this machine)', hint: 'single-machine local Spanner — no GCP project or ADC needed' },
-        ],
-      });
-      if (clack.isCancel(picked)) return;
-      mode = picked as 'connect' | 'provision' | 'omni';
-    }
-
-    if (mode === 'omni') {
-      const nonInteractive = Boolean(opts.backend || opts.endpoint || !process.stdin.isTTY);
-      const omniResult = await runOmniSetup({
-        prompt,
-        readConfig: () => readGlobalConfig(),
-        writeProfile: (profile, pOpts) => writeConnectionProfile(profile, pOpts),
-        installAgents: async () => {
-          const { runInstaller } = await import('../installer');
-          await runInstaller();
-        },
-        endpoint: opts.endpoint,
-        registryDatabase: opts.registryDb,
-        reconfigure: opts.reconfigure,
-        nonInteractive,
-      });
-      if (omniResult.status !== 'complete' && omniResult.status !== 'cancelled') {
-        process.exitCode = 1;
-      }
-      return;
-    }
-
-    if (mode === 'connect') {
-      await runConnectFlow({
-        reconfigure: opts.reconfigure,
-        project: opts.project,
-        instance: opts.instance,
-        registryDatabase: opts.registryDb,
-        nonInteractive: Boolean(opts.instance || !process.stdin.isTTY),
-      });
-      return;
-    }
-
-    const result = await runSetup({
-      gcloud: new Gcloud(),
-      prompt,
-      readDefault: () => ({ ...readGlobalConfig(), ...resolveGlobalDefault() }),
-      writeConfig: (c) => writeGlobalConfig(c),
-      bootstrapRegistry: async (coords) => {
-        const { RegistryStore } = await import('../registry/registry-store');
-        const store = await RegistryStore.openOrCreate(coords);
-        await store.close().catch(() => undefined);
-      },
-      project: opts.project,
-      instance: opts.instance,
-      registryDatabase: opts.registryDb,
-      nonInteractive: Boolean((opts.project && opts.instance) || !process.stdin.isTTY),
-    });
-    // Non-complete outcomes that are the operator's to act on set a non-zero
-    // exit so scripts/CI notice; a plain cancel is a clean 0.
-    if (result.status === 'auth-required' || result.status === 'blocked' || result.status === 'error') {
-      process.exitCode = 1;
-    }
-  });
+  .action((opts: { reconfigure?: boolean; url?: string; registryDb?: string }) => runConnectFlow('setup', opts));
 
 /**
  * spannercg uninit [path]
@@ -1181,25 +1033,24 @@ program
     const { defaultSpannerDatabaseId } = await import('../db/spanner-config');
     const { resolveRegistryCoords } = await import('../db/attach-resolver');
     const { RegistryStore } = await import('../registry/registry-store');
-    const { planDropRepo, executeDropRepo, graphOpener, graphCreator } = await import('../registry/drop-repo');
+    const { planDropRepo, executeDropRepo, graphOpener } = await import('../registry/drop-repo');
     const { loadExcludePatterns } = await import('../project-config');
 
     clack.intro(`Deleting the remote codebase knowledge for "${repoId}"`);
     try {
       // Backend resolution: env, else the machine config from `setup` /
       // `connect`. Without either there is nothing to drop from.
-      const { fromConnectionProfile, formatSpannerBackendLabel, toConnectionProfile } = await import('../db/connection-profile');
+      const { formatSpannerBackendLabel } = await import('../db/connection-profile');
       const coords = resolveRegistryCoords();
       if (!coords) {
-        clack.log.error('No shared instance is configured on this machine — nothing to drop from. Run `spannercg setup` (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
+        clack.log.error('No shared instance is configured on this machine — nothing to drop from. Run `spannercg setup` (or set SPANNERCG_URL and SPANNERCG_TOKEN).');
         process.exitCode = 1;
         clack.outro('');
         return;
       }
-      const profile = toConnectionProfile(coords);
-      clack.log.info(`Backend: ${formatSpannerBackendLabel(profile)}`);
+      clack.log.info(`Backend: ${formatSpannerBackendLabel(coords)}`);
 
-      const reg = await RegistryStore.openOrCreate({ ...fromConnectionProfile(profile), database: coords.database });
+      const reg = await RegistryStore.openOrCreate(coords);
       try {
         const s = clack.spinner();
         s.start('Reading what this repo holds…');
@@ -1251,15 +1102,7 @@ program
 
         const result = await executeDropRepo({
           reg,
-          openGraph: graphOpener({ ...fromConnectionProfile(profile), database: 'placeholder' }),
-          // The drop-verification (zombie-burn) loop compensates for Spanner
-          // Omni's lazy DropDatabase, which can resurrect old storage on a
-          // same-name create. Real Cloud Spanner drops durably, so the
-          // verification (and its extra create/drop admin churn) is confined
-          // strictly to `profile.backend === 'omni'`.
-          createGraph: profile.backend === 'omni'
-            ? graphCreator({ ...fromConnectionProfile(profile), database: 'placeholder' })
-            : undefined,
+          openGraph: graphOpener({ ...coords, database: 'placeholder' }),
           plan,
           unbindRoot: projectPath,
           onProgress: (step, detail) => clack.log.info(`${step}: ${detail}`),
@@ -1292,7 +1135,7 @@ async function indexPreflight(
   const clack = await importESM('@clack/prompts');
   const { envSpannerBackendConfig, defaultSpannerDatabaseId, writeRepoId, readCommittedStoreSource, writeStoreSource } = await import('../db/spanner-config');
   const { resolveRegistryCoords, resolveRegistryTarget, readCommittedRepoId, gitOriginSlug } = await import('../db/attach-resolver');
-  const { formatSpannerBackendLabel, fromConnectionProfile, toConnectionProfile } = await import('../db/connection-profile');
+  const { formatSpannerBackendLabel } = await import('../db/connection-profile');
   const { loadExcludePatterns } = await import('../project-config');
 
   // ── Bind: coordinates live OFF-repo (env pin, else the machine config from
@@ -1308,7 +1151,7 @@ async function indexPreflight(
     if (!repoId && opts.interactive) {
       const fallbackId = path.basename(path.resolve(projectPath)).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
       const suggested = gitOriginSlug(projectPath) ?? fallbackId;
-      clack.log.info(`Backend: ${formatSpannerBackendLabel(coords)}${coords.gcpProjectId && coords.backend !== 'omni' ? ` · project ${coords.gcpProjectId}` : ''}   (machine config from setup)`);
+      clack.log.info(`Backend: ${formatSpannerBackendLabel(coords)}   (machine config from setup)`);
       const ok = await clack.confirm({
         message: `Publish this repo's codebase knowledge as "${suggested}" (database ${defaultSpannerDatabaseId(suggested)})?`,
         initialValue: true,
@@ -1317,7 +1160,7 @@ async function indexPreflight(
       if (ok === true) {
         writeRepoId(projectPath, suggested);
         repoId = suggested;
-        clack.log.success('Bound — repoId written to spannercg.json (commit it; corpus settings kept, no cloud coordinates stored)');
+        clack.log.success('Bound — repoId written to spannercg.json (commit it; corpus settings kept, no URL or token stored)');
       } else {
         clack.log.info('Not bound — indexing locally only (bind later by re-running `spannercg index`).');
       }
@@ -1341,7 +1184,7 @@ async function indexPreflight(
   if (regCfg?.repoId) {
     try {
       const { RegistryStore } = await import('../registry/registry-store');
-      const reg = RegistryStore.open({ ...fromConnectionProfile(toConnectionProfile(regCfg)), database: regCfg.database });
+      const reg = RegistryStore.open(regCfg);
       try {
         const jobs = await reg.listRecentJobs(regCfg.repoId, 1);
         const latest = jobs[0];
@@ -1461,7 +1304,7 @@ program
   .option('--no-scip-guard', 'Acknowledge publishing WITHOUT a SCIP artifact over remote codebase knowledge that has compiler-verified coverage (downgrades verified results to best-effort matching)')
   .option('--store-source', 'Store verbatim source code in Spanner to enable remote repo context for agents')
   .option('--no-store-source', 'Do not store verbatim source code in Spanner (symbol-only remote mode)')
-  .option('--no-local-state', 'Do not create or persist a local .spannercg/ directory in the repository; index using a disposable scratch workspace in $TMPDIR (os.tmpdir(), deleted on exit) and publish to Spanner. Requires a Spanner backend; automatically enabled for env-pinned CI writers (SPANNERCG_SPANNER_*) with no local .spannercg/. Requires no prior init.')
+  .option('--no-local-state', 'Do not create or persist a local .spannercg/ directory in the repository; index using a disposable scratch workspace in $TMPDIR (os.tmpdir(), deleted on exit) and publish it. Requires a configured Worker; automatically enabled for CI writers configured through SPANNERCG_URL and SPANNERCG_TOKEN with no local .spannercg/. Requires no prior init.')
   .addOption(new Option('--ephemeral', 'Deprecated alias for --no-local-state').hideHelp())
   .action(async (pathArg: string | undefined, options: { force?: boolean; quiet?: boolean; verbose?: boolean; scip?: string[]; localState?: boolean; ephemeral?: boolean; scipGuard?: boolean; storeSource?: boolean }) => {
     const projectPath = resolveProjectPath(pathArg);
@@ -1489,7 +1332,7 @@ program
       if (noLocalState) {
         const { resolveWriterTargetSync } = await import('../db/attach-resolver');
         if (!resolveWriterTargetSync(projectPath)) {
-          error('index --no-local-state needs a Spanner backend (`spannercg setup` on this machine + a committed repoId / SPANNERCG_REGISTRY_REPO_ID, or SPANNERCG_SPANNER_* env) — with no local .spannercg/ and no remote backend, nothing would be persisted.');
+          error('index --no-local-state needs a configured Worker (`spannercg setup` on this machine + a committed repoId / SPANNERCG_REGISTRY_REPO_ID, or SPANNERCG_URL and SPANNERCG_TOKEN) — with no local .spannercg/ and no remote backend, nothing would be persisted.');
           process.exit(1);
         }
       }
@@ -1621,7 +1464,7 @@ program
   .description('Sync changes since last index')
   .option('-q, --quiet', 'Suppress output (for git hooks)')
   .option('--scip <paths...>', 'Re-apply user-supplied SCIP index(es) for the synced files (file or targetroot dir, repeatable)')
-  .option('--no-local-state', 'Sync without a local .spannercg/ directory: hydrate a disposable scratch workspace in $TMPDIR (os.tmpdir()) from the remote codebase knowledge (scoped batched reads), sync only what changed on disk, push the delta, and delete the scratch workspace. Requires a Spanner backend (machine config from `spannercg setup` + committed repoId, or SPANNERCG_SPANNER_* env); automatically enabled for env-pinned CI writers with no local .spannercg/.')
+  .option('--no-local-state', 'Sync without a local .spannercg/ directory: hydrate a disposable scratch workspace in $TMPDIR (os.tmpdir()) from the remote codebase knowledge (scoped batched reads), sync only what changed on disk, push the delta, and delete the scratch workspace. Requires a configured Worker (machine config from `spannercg setup` + committed repoId, or SPANNERCG_URL and SPANNERCG_TOKEN); automatically enabled for CI writers configured through the environment with no local .spannercg/.')
   .addOption(new Option('--ephemeral', 'Deprecated alias for --no-local-state').hideHelp())
   .option('--no-scip-guard', 'Acknowledge publishing WITHOUT a SCIP artifact over remote codebase knowledge that has compiler-verified coverage (downgrades verified results to best-effort matching)')
   .option('--store-source', 'Store verbatim source code in Spanner to enable remote repo context for agents')
@@ -1663,7 +1506,7 @@ program
         const { resolveWriterTarget } = await import('../db/attach-resolver');
         const target = await resolveWriterTarget(projectPath);
         if (!target) {
-          error('sync --no-local-state needs a Spanner backend (`spannercg setup` on this machine + a committed repoId, or SPANNERCG_SPANNER_* env) — the remote codebase knowledge IS the state being synced.');
+          error('sync --no-local-state needs a configured Worker (`spannercg setup` on this machine + a committed repoId, or SPANNERCG_URL and SPANNERCG_TOKEN) — the remote codebase knowledge IS the state being synced.');
           process.exit(1);
         }
         activateEphemeralScratch(projectPath);
@@ -1788,9 +1631,9 @@ program
 /**
  * `status --html` / `--dashboard`: the instance-level portal. The portal
  * shows every repo on the shared instance, so it needs instance coordinates
- * only, never a per-repo binding: `SPANNERCG_REGISTRY_*` env, then the
+ * only, never a per-repo binding: env, then the
  * machine config `spannercg setup` / `connect` writes. Collects a snapshot
- * across every repo on the Spanner instance, and either writes a
+ * across every repo on the shared instance, and either writes a
  * self-contained HTML file or serves a live localhost page.
  */
 async function runStatusPortal(
@@ -1798,12 +1641,11 @@ async function runStatusPortal(
   options: { html?: string | boolean; dashboard?: boolean; port?: number },
 ): Promise<void> {
   const { resolveRegistryCoords } = await import('../db/attach-resolver');
-  const { fromConnectionProfile, toConnectionProfile } = await import('../db/connection-profile');
   const registryConfig = resolveRegistryCoords();
   if (!registryConfig) {
     error(
-      'No Spanner instance is configured on this machine. Run `spannercg setup` once ' +
-      '(or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni); after that the portal works from any directory.',
+      'No shared instance is configured on this machine. Run `spannercg setup` once ' +
+      '(or set SPANNERCG_URL and SPANNERCG_TOKEN); after that the portal works from any directory.',
     );
     process.exitCode = 1;
     return;
@@ -1811,7 +1653,7 @@ async function runStatusPortal(
 
   const { collectPortalData } = await import('../portal/collect');
   const collect = () =>
-    collectPortalData({ registry: registryConfig, project: registryConfig.gcpProjectId ?? null, nowMs: Date.now() });
+    collectPortalData({ registry: registryConfig, nowMs: Date.now() });
 
   if (options.dashboard) {
     const { startDashboard } = await import('../portal/dashboard');
@@ -1829,7 +1671,8 @@ async function runStatusPortal(
       let st = searchStores.get(db);
       if (!st) {
         st = SpannerStore.open({
-          ...fromConnectionProfile(toConnectionProfile(registryConfig)),
+          url: registryConfig.url,
+          token: registryConfig.token,
           database: db,
         });
         searchStores.set(db, st);
@@ -1907,7 +1750,7 @@ program
   .action(async (pathArg: string | undefined, options: { json?: boolean; repo?: string; html?: string | boolean; dashboard?: boolean; port?: number }) => {
     const projectPath = resolveProjectPath(pathArg);
 
-    // Instance-level status portal (all repos on the shared Spanner instance),
+    // Instance-level status portal (all repos on the shared instance),
     // distinct from the text views below.
     if (options.html !== undefined || options.dashboard) {
       await runStatusPortal(projectPath, options);
@@ -1927,7 +1770,7 @@ program
       const { formatSpannerBackendLabel } = await import('../db/connection-profile');
       const coords = resolveRegistryCoords();
       if (!coords && options.repo) {
-        error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
+        error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_URL and SPANNERCG_TOKEN).');
         process.exit(1);
       }
       if (coords) {
@@ -1936,7 +1779,7 @@ program
         const { renderInstanceStatus, renderRepoDetail, matchRepo, instanceStatusJson } = await import('../portal/text-status');
         let data;
         try {
-          data = await collectPortalData({ registry: coords, project: coords.gcpProjectId ?? null, nowMs: Date.now() });
+          data = await collectPortalData({ registry: coords, nowMs: Date.now() });
         } catch (err) {
           const { authErrorHint } = await import('../db/spanner-preflight');
           const msg = authErrorHint(err) ?? (err instanceof Error ? err.message : String(err));
@@ -2347,7 +2190,7 @@ program
       if (options.repo) {
         const router = await buildCliRepoRouter();
         if (!router) {
-          error('No shared instance is configured — --repo reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
+          error('No shared instance is configured — --repo reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_URL and SPANNERCG_TOKEN).');
           process.exit(1);
         }
         handler.setRepoRouter(router);
@@ -2400,7 +2243,7 @@ async function openRemoteRepoGraph(
   if (!router) {
     throw new Error(
       'No shared instance is configured — `--repo` reads from the shared instance. ' +
-      'Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).',
+      'Run `spannercg setup` once (or set SPANNERCG_URL and SPANNERCG_TOKEN).',
     );
   }
   let res;
@@ -2443,7 +2286,7 @@ program
     try {
       const router = await buildCliRepoRouter();
       if (!router) {
-        error('No shared instance is configured on this machine — run `spannercg setup` (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
+        error('No shared instance is configured on this machine — run `spannercg setup` (or set SPANNERCG_URL and SPANNERCG_TOKEN).');
         process.exit(1);
       }
       const repos = await router.listRepos();
@@ -2678,7 +2521,7 @@ program
       if (options.repo) {
         const router = await buildCliRepoRouter();
         if (!router) {
-          error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
+          error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_URL and SPANNERCG_TOKEN).');
           process.exit(1);
         }
         handler.setRepoRouter(router);

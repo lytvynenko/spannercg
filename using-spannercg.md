@@ -18,8 +18,8 @@ You never index anything. You read graphs that the platform team already publish
 
 ## Prerequisites
 
-- Your platform team has onboarded repos to a shared Google Cloud Spanner instance (or you have indexed repos into a local Spanner Omni container on this machine). To check, run `spannercg repos`.
-- You configured this machine once with `spannercg connect` (for a team Cloud Spanner instance) or `spannercg setup --backend omni` (for a local Spanner Omni container on `localhost:15000`). The [quick start](README.md#get-started) covers both.
+- Your platform team has onboarded repos to your team's SpannerCG Worker. To check, run `spannercg repos`.
+- You configured this machine once with `spannercg connect`. The [quick start](README.md#get-started) covers it.
 - You use an agent that supports MCP, such as Claude Code, Cursor, Codex CLI, opencode, Hermes Agent, Gemini CLI, Antigravity, or Kiro.
 
 ## How your agent uses SpannerCG
@@ -39,13 +39,13 @@ Installing the plugin bundles the SpannerCG MCP server, usage skills (`spannercg
 - **Antigravity:**
 
   ```bash
-  agy plugin install https://github.com/cloudspannerecosystem/spannercg/plugin
+  agy plugin install https://github.com/lytvynenko/spannercg/plugin
   ```
 
 - **Claude Code:**
 
   ```bash
-  claude plugin marketplace add cloudspannerecosystem/spannercg
+  claude plugin marketplace add lytvynenko/spannercg
   claude plugin install spannercg@spannercg
   ```
 
@@ -54,11 +54,11 @@ Installing the plugin bundles the SpannerCG MCP server, usage skills (`spannercg
 - **Codex:**
 
   ```bash
-  codex plugin marketplace add cloudspannerecosystem/spannercg
+  codex plugin marketplace add lytvynenko/spannercg
   codex plugin add spannercg@spannercg
   ```
 
-After installing, ask your agent to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code) to check your `gcloud` credentials and connect to your team's Spanner instance. In sandboxed agents like Codex, run `npx -y @google-cloud/spannercg connect` once in your terminal instead. SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no agent restart needed.
+After installing, ask your agent to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code) for a guided setup. It has you run `npx -y --allow-git=root github:lytvynenko/spannercg connect` once in your own terminal, so the token never enters the chat. SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no agent restart needed.
 
 > **Avoid duplicate servers:** if you previously configured SpannerCG with `spannercg install`, run `spannercg uninstall` before installing the plugin so the agent doesn't launch two SpannerCG servers.
 
@@ -72,7 +72,7 @@ Platform teams that commit `spannercg.json` can also commit a `.claude/settings.
     "spannercg": {
       "source": {
         "source": "github",
-        "repo": "cloudspannerecosystem/spannercg"
+        "repo": "lytvynenko/spannercg"
       }
     }
   },
@@ -141,7 +141,7 @@ To remove the server from every configured agent, run the following command:
 spannercg uninstall
 ```
 
-Project graphs and your machine configuration are left untouched. To remove the CLI itself, run `npm uninstall -g @google-cloud/spannercg`.
+Project graphs and your machine configuration are left untouched. To remove the CLI itself, run `npm uninstall -g spannercg-cloudflare`.
 
 ## Ask questions about a repo
 
@@ -184,7 +184,7 @@ Every repo on the instance is queryable from anywhere, including repos you never
    The output is similar to the following:
 
    ```
-   Repos on instance spanner-code-knowledge:
+   Repos on instance spannercg.example.workers.dev:
 
      acme/payments-service · 6787b7c5 · java, python
      acme/checkout-web · 9f8e7d6c · typescript
@@ -260,21 +260,13 @@ In order of likelihood:
 2. The agent needs a nudge. Say "use spannercg" once; it sticks for the session.
 3. The agent isn't configured. Run `spannercg install` and check that the agent is listed as configured.
 
-### Tool calls fail with a credentials error
+### Tool calls fail because the token was rejected
 
-Your Google Cloud sign-in expired. Sign in again:
-
-```bash
-gcloud auth application-default login
-```
-
-### `Your account can't read … on instance …`
-
-You're missing the reader role. Ask your platform team for `roles/spanner.databaseReader` on the instance.
+The read token was replaced. Get the current one from your platform team, then run `spannercg connect --reconfigure`.
 
 ### The agent reads files one by one in a repo that should be indexed
 
-Run `spannercg repos` and check that the repo is listed. If it's missing, ask your platform team to onboard it. If it's listed, check that your checkout carries the repo's identity: a committed `repoId` in `spannercg.json`, or a git origin that matches the indexed name. Cloud coordinates come from your machine's `spannercg connect` settings, never from the repo.
+Run `spannercg repos` and check that the repo is listed. If it's missing, ask your platform team to onboard it. If it's listed, check that your checkout carries the repo's identity: a committed `repoId` in `spannercg.json`, or a git origin that matches the indexed name. The Worker URL and token come from your machine's `spannercg connect` settings, never from the repo.
 
 ### Answers describe code that has changed
 
@@ -282,11 +274,7 @@ The graph is as fresh as its last build. Check the indexed commit with `spannerc
 
 ### The dashboard can't reach the remote codebase knowledge
 
-Same causes as the first two checks in [Verify your setup](#verify-your-setup): expired credentials, network or VPN, or a missing reader role (or for local Spanner Omni, a stopped `spannercg-omni` Docker container).
-
-### `Could not connect to local Spanner Omni (omni @ localhost:15000) (ECONNREFUSED)`
-
-If this machine is configured for local Spanner Omni (`backend: 'omni'`), verify that the local container is running (`docker ps`) or start it with `docker start spannercg-omni` (see [Run locally with Spanner Omni instead of Cloud Spanner](README.md#run-locally-with-spanner-omni-instead-of-cloud-spanner)). If `Database "…" is missing on local Spanner Omni` appears after a container recreation, the previous container was started without `-v spannercg-omni:/spanner`; re-run `spannercg setup --backend omni` and `spannercg index`.
+Same causes as the first two checks in [Verify your setup](#verify-your-setup): a replaced token, or the network or VPN.
 
 ### Background helper processes accumulate
 
@@ -307,7 +295,7 @@ spannercg daemon
 | `--json` | `repos`, `status`, `query` | Machine-readable output. |
 | `SPANNERCG_MCP_TOOLS` | environment | Expose more MCP tools to agents, such as `explore,node,search,callers`. The default is `explore` only. |
 
-Your connection settings live in `~/.config/spannercg/config.json` (`%APPDATA%\spannercg` on Windows). The file holds coordinates only; credentials stay with gcloud.
+Your connection settings live in `~/.config/spannercg/config.json` (`%APPDATA%\spannercg` on Windows). The file holds the Worker URL and your token, so only you can read it. Do not commit or share it.
 
 ## What's next
 

@@ -81,7 +81,7 @@ function sample(over: Partial<GraphSample> = {}): GraphSample {
 
 function sources(over: Partial<PortalSources> = {}): PortalSources {
   return {
-    instance: { project: 'acme-prod', instance: 'cg-omni', registryDatabase: 'codegraph-registry' },
+    instance: { label: 'cg.acme.workers.dev', registryDatabase: 'codegraph-registry' },
     nowMs: NOW,
     listRepos: async () => [repoRow()],
     listRecentJobs: async () => [job()],
@@ -130,7 +130,7 @@ describe('buildPortalData', () => {
     expect(data.instance.totalNodes).toBe(2000);
     expect(data.instance.totalEdges).toBe(6000);
     expect(data.instance.reposByStatus.healthy).toBe(2);
-    expect(data.instance.instance).toBe('cg-omni');
+    expect(data.instance.label).toBe('cg.acme.workers.dev');
   });
 
   it('degrades gracefully when a repo graph DB is unreachable', async () => {
@@ -179,25 +179,5 @@ describe('buildPortalData', () => {
       getJobEvents: async () => { throw new Error('registry blip'); },
     }));
     expect(eventsThrow.repos[0]!.status).toBe('healthy'); // did not crash
-  });
-
-  it('sets project: null, edition: "OMNI", and processingUnits: null when backend === "omni"', async () => {
-    const data = await buildPortalData(
-      sources({
-        instance: {
-          backend: 'omni',
-          endpoint: '127.0.0.1:15000',
-          project: 'default',
-          instance: 'default',
-          registryDatabase: 'codegraph-registry',
-          processingUnits: 1000,
-        },
-      })
-    );
-    expect(data.instance.backend).toBe('omni');
-    expect(data.instance.endpoint).toBe('127.0.0.1:15000');
-    expect(data.instance.project).toBeNull();
-    expect(data.instance.edition).toBe('OMNI');
-    expect(data.instance.processingUnits).toBeNull();
   });
 });

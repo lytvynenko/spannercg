@@ -30,9 +30,7 @@ import { isSpannerAttachRoot } from '../src/directory';
 import type { RegistryRepoRow } from '../src/registry/registry-store';
 
 const ENV_KEYS = [
-  'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_PROJECT', 'SPANNERCG_REGISTRY_DATABASE',
-  'SPANNERCG_REGISTRY_ENDPOINT', 'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_ENDPOINT',
-  'SPANNERCG_SPANNER_INSTANCE', 'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_PROJECT',
+  'SPANNERCG_URL', 'SPANNERCG_TOKEN', 'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_SPANNER_DATABASE',
   'XDG_CONFIG_HOME', 'APPDATA',
 ];
 
@@ -115,28 +113,19 @@ describe('repo identity', () => {
 });
 
 describe('registry coordinates (env → machine config)', () => {
-  it('returns null when nothing names an instance (fail-closed)', () => {
+  it('returns null when nothing names a Worker (fail-closed)', () => {
     expect(resolveRegistryCoords()).toBeNull();
   });
 
-  it('reads the machine config (cloud and omni), and Layer 1 env overrides machine config completely', () => {
-    writeMachineConfig({ project: 'p1', instance: 'i1', registryDatabase: 'reg1' });
-    expect(resolveRegistryCoords()).toEqual({ backend: 'cloud', gcpProjectId: 'p1', instance: 'i1', database: 'reg1' });
+  it('reads the machine config, and env replaces it as a whole', () => {
+    writeMachineConfig({ url: 'https://i1.example', token: 't1', registryDatabase: 'reg1' });
+    expect(resolveRegistryCoords()).toEqual({ url: 'https://i1.example', token: 't1', database: 'reg1' });
 
-    writeMachineConfig({ backend: 'omni', endpoint: 'localhost:15000', registryDatabase: 'reg1' });
-    expect(resolveRegistryCoords()).toEqual({ backend: 'omni', gcpProjectId: 'default', instance: 'default', database: 'reg1', endpoint: 'localhost:15000' });
-
-    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
-    process.env.SPANNERCG_SPANNER_ENDPOINT = 'localhost:9999';
+    process.env.SPANNERCG_URL = 'http://localhost:9999';
+    process.env.SPANNERCG_TOKEN = 't-env';
     process.env.SPANNERCG_REGISTRY_DATABASE = 'reg-env';
     __clearAttachCachesForTests(); // coords micro-cache would mask the env change
-    expect(resolveRegistryCoords()).toEqual({
-      backend: 'omni',
-      gcpProjectId: 'default',
-      instance: 'default',
-      database: 'reg-env',
-      endpoint: 'localhost:9999',
-    });
+    expect(resolveRegistryCoords()).toEqual({ url: 'http://localhost:9999', token: 't-env', database: 'reg-env' });
   });
 });
 
@@ -145,7 +134,7 @@ describe('hasAttachIdentity + isSpannerAttachRoot (sync gate)', () => {
     expect(hasAttachIdentity(dir)).toBe(false);           // neither
     writeRepoConfig({ repoId: 'acme/app' });
     expect(hasAttachIdentity(dir)).toBe(false);           // identity, no coords
-    writeMachineConfig({ instance: 'i1' });
+    writeMachineConfig({ url: 'https://i1.example', token: 't1' });
     expect(hasAttachIdentity(dir)).toBe(true);            // both
   });
 
@@ -153,7 +142,7 @@ describe('hasAttachIdentity + isSpannerAttachRoot (sync gate)', () => {
     // Without this, every cloned repo on a configured machine became a
     // spannercg root: daemons + .spannercg/ in unrelated repos, and nested
     // clones shadowing their initialized ancestor.
-    writeMachineConfig({ instance: 'i1' });
+    writeMachineConfig({ url: 'https://i1.example', token: 't1' });
     writeGitOrigin('https://github.com/acme/app.git');
     expect(hasAttachIdentity(dir)).toBe(false);
     expect(isSpannerAttachRoot(dir)).toBe(false);
@@ -162,7 +151,7 @@ describe('hasAttachIdentity + isSpannerAttachRoot (sync gate)', () => {
   });
 
   it('a whitespace-stuffed .git/config cannot wedge the gate (ReDoS guard)', () => {
-    writeMachineConfig({ instance: 'i1' });
+    writeMachineConfig({ url: 'https://i1.example', token: 't1' });
     fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
     // 4MB of newlines inside the origin section — the old regex went quadratic.
     fs.writeFileSync(path.join(dir, '.git', 'config'),
@@ -177,7 +166,7 @@ describe('hasAttachIdentity + isSpannerAttachRoot (sync gate)', () => {
     expect(isSpannerAttachRoot(dir)).toBe(false);         // coordinates in the repo are dead
     writeRepoConfig({ repoId: 'acme/app' });
     expect(isSpannerAttachRoot(dir)).toBe(false);         // no coords on this machine
-    writeMachineConfig({ instance: 'i1' });
+    writeMachineConfig({ url: 'https://i1.example', token: 't1' });
     expect(isSpannerAttachRoot(dir)).toBe(true);          // engineer-attach shape
   });
 });
@@ -190,47 +179,36 @@ async function resolveFresh(...args: Parameters<typeof resolveAttachBackend>) {
 }
 
 describe('resolveAttachBackend', () => {
-  it('short-circuits on the env pin (SPANNERCG_SPANNER_*); a committed spanner block is ignored', async () => {
+  it('short-circuits on the env pin; a committed spanner block is ignored', async () => {
     // A legacy committed block must NOT resolve — coordinates live off-repo.
     writeRepoConfig({ spanner: { instance: 'i', database: 'd', endpoint: 'localhost:15000' } });
     const dead = await resolveFresh(dir, { listRepos: async () => { throw new Error('must not be called'); } });
     expect(dead).toMatchObject({ ok: false, reason: 'no-identity' });
-    process.env.SPANNERCG_SPANNER_INSTANCE = 'i';
+    process.env.SPANNERCG_URL = 'https://i.example';
+    process.env.SPANNERCG_TOKEN = 't';
     process.env.SPANNERCG_SPANNER_DATABASE = 'd';
     const res = await resolveFresh(dir, { listRepos: async () => { throw new Error('must not be called'); } });
-    expect(res).toMatchObject({ ok: true, source: 'env', cfg: { instance: 'i', database: 'd' } });
+    expect(res).toMatchObject({ ok: true, source: 'env', cfg: { url: 'https://i.example', database: 'd' } });
   });
 
-  it('resolves repoId → registry → graph_database for both cloud and omni profiles', async () => {
+  it('resolves repoId → registry → graph_database', async () => {
     writeRepoConfig({ repoId: 'acme/app' });
-    writeMachineConfig({ project: 'p', instance: 'i1', registryDatabase: 'reg' });
+    writeMachineConfig({ url: 'https://i1.example', token: 't1', registryDatabase: 'reg' });
     const res = await resolveFresh(dir, {
       listRepos: async (coords) => {
-        expect(coords).toMatchObject({ instance: 'i1', database: 'reg', gcpProjectId: 'p' });
+        expect(coords).toMatchObject({ url: 'https://i1.example', token: 't1', database: 'reg' });
         return [row('other/repo', 'cg-other'), row('acme/app', 'cg-acme-app')];
       },
     });
     expect(res).toMatchObject({
       ok: true, source: 'registry', repoId: 'acme/app',
-      cfg: { backend: 'cloud', instance: 'i1', database: 'cg-acme-app', gcpProjectId: 'p' },
-    });
-
-    writeMachineConfig({ backend: 'omni', endpoint: 'localhost:15000', registryDatabase: 'reg' });
-    const omniRes = await resolveFresh(dir, {
-      listRepos: async (coords) => {
-        expect(coords).toMatchObject({ instance: 'default', database: 'reg', endpoint: 'localhost:15000' });
-        return [row('acme/app', 'cg-acme-app')];
-      },
-    });
-    expect(omniRes).toMatchObject({
-      ok: true, source: 'registry', repoId: 'acme/app',
-      cfg: { backend: 'omni', instance: 'default', database: 'cg-acme-app', endpoint: 'localhost:15000', gcpProjectId: 'default' },
+      cfg: { url: 'https://i1.example', token: 't1', database: 'cg-acme-app' },
     });
   });
 
   it('matches case-insensitively only when unambiguous, never fuzzy', async () => {
     writeRepoConfig({ repoId: 'ACME/App' });
-    writeMachineConfig({ instance: 'i1' });
+    writeMachineConfig({ url: 'https://i1.example', token: 't1' });
     const ci = await resolveFresh(dir, { listRepos: async () => [row('acme/app', 'cg-a')] });
     expect(ci).toMatchObject({ ok: true, repoId: 'acme/app' });
     // Two case-variants → ambiguous → not registered (no guessing on attach).
@@ -252,9 +230,9 @@ describe('resolveAttachBackend', () => {
     writeRepoConfig({ repoId: 'acme/app' });
     res = await resolveFresh(dir, { listRepos: async () => [] });
     expect(res).toMatchObject({ ok: false, reason: 'no-coords' });
-    if (!res.ok) expect(res.detail).toContain('spannercg setup');
+    if (!res.ok) expect(res.detail).toContain('spannercg connect');
     // coords, repo not in the phone book
-    writeMachineConfig({ instance: 'i1' });
+    writeMachineConfig({ url: 'https://i1.example', token: 't1' });
     res = await resolveFresh(dir, { listRepos: async () => [row('other/repo', 'cg-o')] });
     expect(res).toMatchObject({ ok: false, reason: 'repo-not-registered' });
     // registry read blows up

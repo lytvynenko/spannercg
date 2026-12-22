@@ -18,7 +18,6 @@
  * ones a user actually asks. Brand is SpannerCG throughout.
  */
 
-import { formatSpannerBackendLabel, isOmniConfig } from '../db/connection-profile';
 import { bytesLabel, countLabel } from './metrics';
 import type { PortalData, RepoStatus, RepoSummary } from './types';
 
@@ -408,8 +407,6 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
     : `<div class="empty">No repositories indexed on this instance yet.<br>`
       + `Run <span class="mono">spannercg index</span> from a project to onboard it.</div>`;
 
-  const edition = inst.edition ? ` · ${esc(inst.edition)}` : '';
-  const pu = inst.processingUnits != null ? ` · ${inst.processingUnits} PU` : '';
 
   // Search bar — live dashboard only (the static snapshot has no server to
   // answer /api/search), and only when the server actually wired a runner.
@@ -933,19 +930,12 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
   })();
 </script>` : '';
 
-  const isOmni = isOmniConfig(inst);
-  const instDisplay = isOmni ? formatSpannerBackendLabel(inst) : inst.instance;
-  const instHeaderHtml = isOmni
-    ? `<span class="mono">${esc(instDisplay)}</span> <span class="muted mono">/ ${esc(inst.registryDatabase)}</span>${edition}${pu}`
-    : `${esc(inst.project ?? '—')} <span class="mono">/ ${esc(inst.instance)}</span>
-      <span class="muted mono">/ ${esc(inst.registryDatabase)}</span>${edition}${pu}`;
-
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SpannerCG — ${esc(instDisplay)}</title>
+<title>SpannerCG — ${esc(inst.label)}</title>
 <style>${STYLE}</style>
 </head>
 <body>
@@ -957,7 +947,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
   </header>
 
   <div class="inst-bar">
-    <div class="inst-id">${instHeaderHtml}</div>
+    <div class="inst-id"><span class="mono">${esc(inst.label)}</span> <span class="muted mono">/ ${esc(inst.registryDatabase)}</span></div>
     <div class="inst-metrics">
       ${metric(countLabel(inst.repoCount), 'repositories')}
       ${metric(countLabel(inst.totalNodes), 'symbols')}
@@ -973,7 +963,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
 
   ${cards}
 
-  <footer>SpannerCG · one shared knowledge graph of your code, served from Cloud Spanner.</footer>
+  <footer>SpannerCG · one shared knowledge graph of your code, served from Cloudflare.</footer>
 </div>
 ${liveJs}
 </body>

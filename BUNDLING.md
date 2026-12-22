@@ -1,5 +1,7 @@
 # Distribution: self-contained bundles
 
+> This fork has no published releases or npm package yet: install it from GitHub, as the [README](README.md#get-started) shows. The rest describes the bundle builder.
+
 SpannerCG ships a **vendored Node runtime** alongside the app. Because Node 22.16+
 has a built-in real SQLite (`node:sqlite`, with WAL + FTS5), bundling Node means:
 
@@ -46,7 +48,7 @@ linux/amd64`).
    Releases, symlinks `spannercg` onto PATH. Re-run to upgrade; `--uninstall` to
    remove.
 2. **npm** ([`scripts/npm-shim.js`](scripts/npm-shim.js)) — preserves
-   `npm i -g @google-cloud/spannercg`. The main package is a tiny shim; the
+   `npm i -g spannercg-cloudflare`. The main package is a tiny shim; the
    bundles ship as per-platform `optionalDependencies`
    (`spannercg-<target>` with `os`/`cpu`), so npm installs only the
    matching one. The shim — run by the user's Node — execs the bundle, so the

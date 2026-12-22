@@ -15,7 +15,7 @@
  *     `repoId`, merged without clobbering sibling keys. No cloud coordinate
  *     ever lands in spannercg.json.
  *   - defaultSpannerDatabaseId: repoId folding (incl. owner/repo slashes) +
- *     Spanner's 30-char limit.
+ *     the Worker's 64-char limit.
  *   - envSpannerBackendConfig / envRegistryBackendConfig: the env pins that
  *     replace committed blocks for CI and tests.
  *   - CLI: the retired verbs (`init`, `attach`) and flags (`--spanner-*`)
@@ -42,41 +42,20 @@ import { readCommittedRepoId } from '../src/db/attach-resolver';
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
 
 describe('classifySpannerError', () => {
-  const cfg = { gcpProjectId: 'proj-x', instance: 'inst-y', database: 'db-z' };
+  const cfg = { url: 'https://cg.example.workers.dev', database: 'db-z' };
 
-  it('UNAUTHENTICATED (16) → gcloud ADC guidance', () => {
-    expect(classifySpannerError({ code: 16 }, cfg)).toContain('gcloud auth application-default login');
-  });
-
-  it('missing-ADC message text (no code) → gcloud ADC guidance', () => {
-    expect(
-      classifySpannerError(new Error('Could not load the default credentials'), cfg)
-    ).toContain('gcloud auth application-default login');
-  });
-
-  it('PERMISSION_DENIED (7) → names the roles and the instance', () => {
-    const msg = classifySpannerError({ code: 7 }, cfg);
-    expect(msg).toContain('roles/spanner.databaseUser');
-    expect(msg).toContain('roles/spanner.databaseAdmin');
-    expect(msg).toContain('inst-y');
-    expect(msg).toContain('proj-x');
-  });
-
-  it('NOT_FOUND (5) → names the instance and the project fallback', () => {
-    const msg = classifySpannerError({ code: 5 }, { instance: 'inst-y', database: 'db-z' });
-    expect(msg).toContain('inst-y');
-    expect(msg).toContain('ADC default project');
-  });
-
-  it('connection refused WITH a local endpoint → Omni container guidance', () => {
-    const msg = classifySpannerError(new Error('14 UNAVAILABLE: connect ECONNREFUSED 127.0.0.1:15000'),
-      { backend: 'omni', gcpProjectId: 'default', instance: 'default', database: 'db-z', endpoint: 'localhost:15000' });
-    expect(msg).toContain('localhost:15000');
-    expect(msg).toContain('docker');
+  it.each([
+    [16, 'rejected this machine'],
+    [7, 'needs the write token'],
+    [5, 'Database "db-z" does not exist on cg.example.workers.dev'],
+    [14, 'Could not reach cg.example.workers.dev'],
+  ])('code %i names the fix', (code, expected) => {
+    expect(classifySpannerError({ code }, cfg)).toContain(expected);
+    expect(classifySpannerError({ grpcCode: code }, cfg)).toContain(expected);
   });
 
   it('anything else → surfaces the raw message', () => {
-    expect(classifySpannerError(new Error('DEADLINE_EXCEEDED weirdness'), cfg)).toContain('DEADLINE_EXCEEDED weirdness');
+    expect(classifySpannerError(new Error('SQLITE weirdness'), cfg)).toContain('SQLITE weirdness');
   });
 });
 
@@ -106,11 +85,11 @@ describe('writeRepoId / defaultSpannerDatabaseId', () => {
     expect(parsed.repoId).toBe('new-name');
   });
 
-  it('defaultSpannerDatabaseId folds the repoId and respects the 30-char limit', () => {
+  it('defaultSpannerDatabaseId folds the repoId and respects the 64-char limit', () => {
     expect(defaultSpannerDatabaseId('My_Big Repo!!')).toBe('cg-my-big-repo');
     expect(defaultSpannerDatabaseId('acme/api')).toBe('cg-acme-api');
-    const long = defaultSpannerDatabaseId('a'.repeat(64));
-    expect(long.length).toBeLessThanOrEqual(30);
+    const long = defaultSpannerDatabaseId('a'.repeat(60) + '/' + 'b'.repeat(9));
+    expect(long.length).toBeLessThanOrEqual(64);
     expect(long.startsWith('cg-')).toBe(true);
     expect(long.endsWith('-')).toBe(false);
   });
@@ -141,46 +120,31 @@ describe('writeRepoId / defaultSpannerDatabaseId', () => {
 
 describe('env pins (the only per-repo coordinate override left)', () => {
   const KEYS = [
-    'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_PROJECT', 'SPANNERCG_SPANNER_INSTANCE',
-    'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_ENDPOINT',
-    'SPANNERCG_REGISTRY_PROJECT', 'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_DATABASE',
-    'SPANNERCG_REGISTRY_ENDPOINT', 'SPANNERCG_REGISTRY_REPO_ID',
+    'SPANNERCG_URL', 'SPANNERCG_TOKEN', 'SPANNERCG_SPANNER_DATABASE',
+    'SPANNERCG_REGISTRY_DATABASE', 'SPANNERCG_REGISTRY_REPO_ID',
   ];
   const saved: Record<string, string | undefined> = {};
   beforeEach(() => { for (const k of KEYS) { saved[k] = process.env[k]; delete process.env[k]; } });
   afterEach(() => { for (const k of KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } });
 
-  it('envSpannerBackendConfig needs Layer 1 (cloud instance or omni backend) AND database', () => {
+  const url = 'https://cg.example.workers.dev';
+
+  it('envSpannerBackendConfig needs the URL, the token AND the database', () => {
     expect(envSpannerBackendConfig()).toBeNull();
-    process.env.SPANNERCG_SPANNER_INSTANCE = 'i';
+    process.env.SPANNERCG_URL = url;
+    process.env.SPANNERCG_TOKEN = 't';
     expect(envSpannerBackendConfig()).toBeNull();
     process.env.SPANNERCG_SPANNER_DATABASE = 'd';
-    expect(envSpannerBackendConfig()).toEqual({ backend: 'cloud', instance: 'i', database: 'd' });
-
-    delete process.env.SPANNERCG_SPANNER_INSTANCE;
-    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
-    process.env.SPANNERCG_SPANNER_ENDPOINT = 'localhost:15000';
-    expect(envSpannerBackendConfig()).toEqual({
-      backend: 'omni',
-      gcpProjectId: 'default',
-      instance: 'default',
-      database: 'd',
-      endpoint: 'localhost:15000',
-    });
+    expect(envSpannerBackendConfig()).toEqual({ url, token: 't', database: 'd' });
   });
 
-  it('envRegistryBackendConfig shares Layer 1 with the spanner profile AND requires SPANNERCG_REGISTRY_REPO_ID', () => {
+  it('envRegistryBackendConfig needs the URL, the token AND the repo id', () => {
     expect(envRegistryBackendConfig()).toBeNull();
-    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
-    process.env.SPANNERCG_SPANNER_ENDPOINT = 'localhost:15000';
+    process.env.SPANNERCG_URL = url;
+    process.env.SPANNERCG_TOKEN = 't';
     expect(envRegistryBackendConfig()).toBeNull();
     process.env.SPANNERCG_REGISTRY_REPO_ID = 'acme/api';
-    expect(envRegistryBackendConfig()).toMatchObject({
-      gcpProjectId: 'default',
-      instance: 'default',
-      repoId: 'acme/api',
-      endpoint: 'localhost:15000',
-    });
+    expect(envRegistryBackendConfig()).toEqual({ url, token: 't', repoId: 'acme/api' });
   });
 });
 
@@ -220,7 +184,7 @@ describe('CLI: coordinates never touch spannercg.json', () => {
     // the pin here is what lands on DISK: no committed coordinates, and no
     // leftover workspace.
     const { code } = run(['index', dir], {
-      SPANNERCG_SPANNER_BACKEND: 'omni', SPANNERCG_SPANNER_DATABASE: 'db-1', SPANNERCG_SPANNER_ENDPOINT: 'localhost:1',
+      SPANNERCG_URL: 'http://localhost:1', SPANNERCG_TOKEN: 't', SPANNERCG_SPANNER_DATABASE: 'db-1',
     });
     expect(code).not.toBe(0);
     expect(fs.existsSync(path.join(dir, 'spannercg.json'))).toBe(false);

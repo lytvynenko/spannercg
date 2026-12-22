@@ -47,6 +47,8 @@ declare module '@clack/prompts' {
     validate?: (value: string | undefined) => string | Error | undefined;
   }): Promise<string | symbol>;
 
+  export function password(opts: { message: string }): Promise<string | symbol>;
+
   export function spinner(): {
     start(message?: string): void;
     stop(message?: string): void;
