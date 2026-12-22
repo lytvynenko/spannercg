@@ -1,6 +1,8 @@
 # SpannerCG
 
-**One shared code graph for your whole team, served from Google Cloud Spanner.** The platform team indexes each repo once and publishes its graph to a shared Spanner instance. Every engineer's AI agent then reads that same graph: no local indexing, no per-repo setup. Ask how something works and get the exact source, the call paths, and the blast radius in one call, for repos you cloned and repos you never did. Local deployment on a single machine is also supported via [Spanner Omni](#run-locally-with-spanner-omni-instead-of-cloud-spanner).
+**One shared code graph for your whole team, served from Cloudflare.** The platform team indexes each repo once and publishes its graph to one Cloudflare Worker. Every engineer's AI agent then reads that same graph: no local indexing, no per-repo setup. Ask how something works and get the exact source, the call paths, and the blast radius in one call, for repos you cloned and repos you never did.
+
+> This is a fork of [cloudspannerecosystem/spannercg](https://github.com/cloudspannerecosystem/spannercg) that stores the graphs in Cloudflare Durable Objects instead of Google Cloud Spanner. The product name, the `spannercg` command and the `SPANNERCG_` variables are unchanged. It is not affiliated with or supported by Google. See [How it works on Cloudflare](#how-it-works-on-cloudflare).
 
 <img src="https://raw.githubusercontent.com/cloudspannerecosystem/spannercg/main/assets/dashboard-repo-details.png" alt="SpannerCG dashboard showing every repo on the shared instance, with one repo's details expanded" width="900" />
 
@@ -13,7 +15,8 @@
   - [Connect as an individual engineer](#connect-as-an-individual-engineer)
   - [Onboard repos as the platform team](#onboard-repos-as-the-platform-team)
   - [Configure your agents](#configure-your-agents)
-  - [Run locally with Spanner Omni instead of Cloud Spanner](#run-locally-with-spanner-omni-instead-of-cloud-spanner)
+  - [Run it on your own machine](#run-it-on-your-own-machine)
+- [How it works on Cloudflare](#how-it-works-on-cloudflare)
 - [Documentation](#documentation)
 - [Language support](#language-support)
 - [License](#license)
@@ -25,10 +28,10 @@ SpannerCG serves one shared code graph to a whole team. Which commands you run d
 | | Platform team: runs the graph | Individual engineer: uses the graph |
 |---|---|---|
 | **Goal** | Onboard repos and keep their graphs fresh on the shared instance. | Get accurate answers in your agent about any onboarded repo. |
-| **One-time setup** | `spannercg setup` provisions or verifies the instance. | Install the SpannerCG plugin (or run `spannercg connect`) to connect to your team's instance. |
+| **One-time setup** | Deploy the Worker, then `spannercg setup`. | Install the SpannerCG plugin (or run `spannercg connect`) with the Worker URL and the read token. |
 | **Per repo** | `census`, then `index` to publish; `sync` to keep fresh. | Nothing. Open the repo; your agent attaches automatically. |
 | **Indexing** | Yes, with a SCIP artifact for compiler-verified references. | Never. Reads the published graph. |
-| **What's committed** | A small `spannercg.json`: the repo ID and exclude patterns, never cloud coordinates. | Nothing. You clone what the platform team set up. |
+| **What's committed** | A small `spannercg.json`: the repo ID and exclude patterns, never a URL or token. | Nothing. You clone what the platform team set up. |
 | **Main commands** | `setup`, `census`, `index`, `sync`, `repos`, `status --dashboard`, `drop-repo` | `connect`, then `repos` to browse. Your agent does the rest. |
 
 ## Get started
@@ -42,24 +45,24 @@ If your platform team already runs a shared SpannerCG instance, install SpannerC
 - **Antigravity:**
 
   ```bash
-  agy plugin install https://github.com/cloudspannerecosystem/spannercg/plugin
+  agy plugin install https://github.com/lytvynenko/spannercg/plugin
   ```
 
 - **Claude Code:**
 
   ```bash
-  claude plugin marketplace add cloudspannerecosystem/spannercg
+  claude plugin marketplace add lytvynenko/spannercg
   claude plugin install spannercg@spannercg
   ```
 
 - **Codex:**
 
   ```bash
-  codex plugin marketplace add cloudspannerecosystem/spannercg
+  codex plugin marketplace add lytvynenko/spannercg
   codex plugin add spannercg@spannercg
   ```
 
-After installing, open your agent and ask it to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code) to verify Google Cloud credentials and connect to your team's Spanner instance. You can also run `npx -y @google-cloud/spannercg connect` once in your terminal (recommended in sandboxed environments like Codex). SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no restart required.
+After installing, open your agent and ask it to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code) for a guided setup. It has you run `npx -y github:lytvynenko/spannercg connect` once in your own terminal, so the token never enters the chat. SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no restart required.
 
 For Claude Code tool permissions and team-wide automatic repo setup, see [Use SpannerCG with your AI agent](using-spannercg.md#install-as-an-agent-plugin-recommended).
 
@@ -86,7 +89,7 @@ Platform teams onboarding repositories (`setup`, `census`, `index`, `sync`) — 
 2. Install the CLI:
 
    ```bash
-   npm i -g @google-cloud/spannercg
+   npm i -g github:lytvynenko/spannercg
    ```
 
 3. Confirm that it resolves:
@@ -99,32 +102,17 @@ Platform teams onboarding repositories (`setup`, `census`, `index`, `sync`) — 
 
 Your platform team has onboarded the repos. Your whole setup is one command.
 
-1. Sign in to Google Cloud, then connect this machine. Get the project, instance, and registry database names from your platform team, who also grants you the `roles/spanner.databaseReader` role on the instance:
+1. Connect this machine. Get the Worker URL and the read token from your platform team:
 
    ```bash
-   gcloud auth application-default login
    spannercg connect
    ```
 
-   The output is similar to the following. Your answers follow the `│` marks:
+   It asks for the URL, the token (not shown as you type) and the registry database name, checks them against the Worker, and saves them to `~/.config/spannercg/config.json`, readable by you only. The output ends similar to the following:
 
    ```
-   ┌  Connect this machine to your team's remote codebase knowledge
-   │
-   ◆  Google Cloud project id
-   │  acme-prod
-   │
-   ◆  Spanner instance id
-   │  spanner-code-knowledge
-   │
-   ◆  Registry database name
-   │  spannercg-reg
-   │
-   ◇  Checking Google Cloud credentials…
-   ◇  Checking access to the remote codebase knowledge…
-   │
    ●  Connected — 12 repositories are served from this instance.
-   ●  Saved to ~/.config/spannercg/config.json. Repos that commit a "repoId" now attach automatically.
+   ●  Saved to ~/.config/spannercg/config.json (readable by you only). Repos that commit a "repoId" now attach automatically.
    │
    ◆  Add the spannercg server to your coding agents now?
    │  Yes
@@ -147,7 +135,7 @@ Your platform team has onboarded the repos. Your whole setup is one command.
    The output is similar to the following:
 
    ```
-   Repos on instance spanner-code-knowledge:
+   Repos on instance spannercg.example.workers.dev:
 
      acme/payments-service · 6787b7c5 · java, python
      acme/checkout-web · 9f8e7d6c · typescript
@@ -164,42 +152,38 @@ Your platform team has onboarded the repos. Your whole setup is one command.
 
 ### Onboard repos as the platform team
 
-1. Provision the shared instance once. SpannerCG runs on a Spanner Enterprise edition instance that autoscales between 1 and 3 nodes (to provision the instance, catalog database, IAM, keyless CI, and an optional scheduled sync job with Terraform instead, see [Deploy SpannerCG with Terraform](terraform/README.md)):
+1. Deploy the Worker once, to your own Cloudflare account. You need Node.js 22.19 or later for this step and, for anything but small repos, the [Workers Paid plan](#cost-and-limits):
 
    ```bash
-   gcloud auth application-default login
-   spannercg setup
+   git clone https://github.com/lytvynenko/spannercg && cd spannercg/worker
+   npm ci
+   npx cf auth login
+
+   umask 077
+   printf 'SPANNERCG_READ_TOKEN=%s\nSPANNERCG_WRITE_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env.production.local
+   npx cf deploy --secrets-file .env.production.local
    ```
 
-   The output is similar to the following. Your answers follow the `│` marks:
+   The deploy prints the Worker's URL. Move both tokens from `.env.production.local` to your password manager, then delete the file. Give engineers the read token only; whoever holds the write token can change or delete every graph.
+
+   Then connect this machine and create the registry database. Paste the write token when asked:
+
+   ```bash
+   spannercg setup --url https://spannercg.example.workers.dev
+   ```
+
+   The output is similar to the following:
 
    ```
-   ┌  spannercg setup
+   ┌  Set up your team’s remote codebase knowledge
    │
-   ◆  What do you want to do?
-   │  Provision or manage the shared instance
+   ◆  Write token
+   │  ▪▪▪▪▪▪▪▪▪▪▪▪
    │
-   ◇  Checking gcloud credentials…
-   ●  Signed in as you@acme.com
+   ●  Connected — 0 repositories are served from this instance.
+   ●  Saved to ~/.config/spannercg/config.json (readable by you only). Repos that commit a "repoId" now attach automatically.
    │
-   ◆  GCP project
-   │  acme-prod
-   │
-   ◆  Spanner instance
-   │  Create "spanner-code-knowledge"   (Enterprise · autoscales 1–3 nodes · recommended)
-   │
-   ◆  Region config
-   │  regional-us-central1
-   │
-   ◆  Create "spanner-code-knowledge" in acme-prod (regional-us-central1)?
-   │  Yes
-   │
-   ◇  Creating "spanner-code-knowledge"…
-   ●  Created "spanner-code-knowledge" ✓
-   │
-   ◆  Configuration complete — Saved to ~/.config/spannercg/config.json
-   │
-   └  Ready. Onboard a repo:  cd <repo> && spannercg census  then  spannercg index --scip <artifact>
+   └  Done — open any onboarded repo in your agent and just ask.
    ```
 
 2. Scope the corpus before you index. `census` classifies the repo's files and excludes the test fixtures that would degrade answer accuracy:
@@ -212,7 +196,7 @@ Your platform team has onboarded the repos. Your whole setup is one command.
    The output is similar to the following:
 
    ```
-   Backend: instance spanner-code-knowledge   (machine config from setup)
+   Backend: spannercg.example.workers.dev   (machine config from setup)
    Census — ~/code/payments-service
      1,482 indexable files · 1,210 code · 214 fixtures · 58 generated
 
@@ -240,7 +224,7 @@ Your platform team has onboarded the repos. Your whole setup is one command.
    The output is similar to the following:
 
    ```
-   ℹ Backend: instance spanner-code-knowledge · project acme-prod   (machine config from setup)
+   ℹ Backend: spannercg.example.workers.dev   (machine config from setup)
    ◆  Publish this repo's codebase knowledge as "acme/payments-service" (database cg-acme-payments-service)?
    │  Yes
    │
@@ -261,7 +245,7 @@ Your platform team has onboarded the repos. Your whole setup is one command.
 
    **Note:** `spannercg index` also works without `--scip`; symbol references then resolve by best-effort name matching until you add an artifact. To produce the artifacts, see [SCIP build recipes](docs/examples/scip-build-recipes/README.md).
 
-4. Commit the repo ID that `index` wrote. The committed ID is how engineers get access: when they ask questions in a clone, their coding agent reads it to find the repo's knowledge on the shared instance. The file carries only the repo's name and your corpus settings, never a project, instance, or database name:
+4. Commit the repo ID that `index` wrote. The committed ID is how engineers get access: when they ask questions in a clone, their coding agent reads it to find the repo's knowledge on the shared instance. The file carries only the repo's name and your corpus settings, never a URL, token, or database name:
 
    ```bash
    git add spannercg.json && git commit -m "spannercg: onboard to shared graph"
@@ -296,7 +280,7 @@ Your platform team has onboarded the repos. Your whole setup is one command.
    The output is similar to the following:
 
    ```
-   Repos on instance spanner-code-knowledge:
+   Repos on instance spannercg.example.workers.dev:
 
      acme/payments-service · 6787b7c5 · java, python
      acme/checkout-web · 9f8e7d6c · typescript
@@ -365,47 +349,41 @@ To remove the server from every agent it was installed into:
 spannercg uninstall
 ```
 
-Project graphs and your machine configuration are left untouched. To remove the CLI itself, run `npm uninstall -g @google-cloud/spannercg`.
+Project graphs and your machine configuration are left untouched. To remove the CLI itself, run `npm uninstall -g spannercg-cloudflare`.
 
-### Run locally with Spanner Omni instead of Cloud Spanner
+### Run it on your own machine
 
-To run SpannerCG entirely on your own machine without a Google Cloud project, `gcloud`, or ADC credentials, use **Spanner Omni** in Docker (see the [Spanner Omni setup guide](https://docs.cloud.google.com/spanner-omni/setup) and [editions and licensing overview](https://docs.cloud.google.com/spanner-omni/editions-overview)). Spanner Omni mode is intended for local single-machine experimentation and development; for shared team or enterprise production deployments, use Google Cloud Spanner:
+The Worker runs locally without a Cloudflare account. Its data stays in `worker/.cloudflare/`:
 
-1. Start the local Spanner Omni container with `--network host`, `--cpus=4`, and a named Docker volume (`-v spannercg-omni:/spanner`) so your catalog and graph databases persist across container restarts:
+```bash
+cd worker
+npm ci
+cp .dev.vars.example .dev.vars   # then fill in two tokens of your choice
+npm run dev
+```
 
-   ```bash
-   docker run -d --name spannercg-omni --network host --cpus=4 -v spannercg-omni:/spanner \
-     us-docker.pkg.dev/spanner-omni/images/spanner-omni:2026.r4-lts.1 start-single-server
-   ```
+In another terminal, run `spannercg setup --reconfigure` with the URL it printed and your write token. Plain `http` is accepted for this machine only; every other URL must be `https`.
 
-   **Platform & resource notes:**
-   - **Linux `x86_64`:** Run the `docker run` command above directly. Spanner Omni's `start-single-server` mode binds its internal and gRPC API services strictly to loopback (`127.0.0.1:15000`), so `--network host` is required (`-p 15000:15000` bridge forwarding cannot reach loopback inside the container).
-   - **macOS:** See the [Spanner Omni setup documentation](https://docs.cloud.google.com/spanner-omni/setup). If you run the container under Docker Desktop, host networking (opt-in, Docker Desktop 4.34+: **Settings -> Resources -> Network -> Enable host networking**) is required.
-   - **CPU & memory sizing:** The example above uses `--cpus=4` (Spanner Omni recommends 4 GB of RAM per vCPU, or 16 GB at `--cpus=4`; use `--cpus=2` on memory-constrained workstations). For edition and licensing details, see the [Spanner Omni editions overview](https://docs.cloud.google.com/spanner-omni/editions-overview).
+## How it works on Cloudflare
 
-2. Configure this machine for local Spanner Omni (or run `spannercg setup` interactively and choose **Use local Spanner Omni**):
+One Worker ([`worker/src/index.ts`](worker/src/index.ts)) checks the token and passes each request to a [SQLite-backed Durable Object](https://developers.cloudflare.com/durable-objects/): one object per repo graph, plus one for the registry that lists them. The CLI, the MCP server and the dashboard are the only clients, and they talk to it over HTTPS.
 
-   ```bash
-   # Default local Spanner Omni gRPC port (localhost:15000)
-   spannercg setup --backend omni
+| Google Cloud version | This fork |
+|---|---|
+| Spanner instance | One Worker |
+| Spanner database per repo | One Durable Object per repo |
+| Google sign-in and IAM roles | A read token and a write token, stored as Worker secrets |
+| Google Cloud CLI, Terraform, Spanner Omni | `cf deploy`; `cf dev` for local use |
 
-   # Or specify a custom local loopback port (for example, localhost:15001)
-   spannercg setup --backend omni --endpoint localhost:15001
-   ```
+Queries accept a single `SELECT`, whichever token is used. A write that depends on something the client read is refused if that has changed since, and the client starts again.
 
-   `setup` verifies that the target endpoint is healthy (`SERVING`), bootstraps the local `codegraph-registry` catalog database, saves `{ "backend": "omni", "endpoint": "localhost:15000", "registryDatabase": "codegraph-registry" }` (or your custom `--endpoint`) to `~/.config/spannercg/config.json`, and offers to wire MCP into your local coding agents. To switch an already-configured machine to a different local port later, pass `--reconfigure` (for example, `spannercg setup --backend omni --endpoint localhost:15001 --reconfigure`).
+**Tokens are shared, not personal.** Anyone with the read token can read every indexed repo, including its source when you index with `--store-source`. To revoke access, set a new value with `npx cf workers secrets update` and hand it out again. For per-person sign-in, put the Worker behind your own access control.
 
-3. Index and manage repositories locally on your machine:
+### Cost and limits
 
-   ```bash
-   cd your-project
-   spannercg census
-   spannercg index --store-source
-   ```
-
-   From then on, `spannercg sync`, `spannercg repos`, `spannercg status --dashboard`, `spannercg drop-repo`, and `spannercg_explore` in your coding agent all work against `omni @ localhost:15000`.
-   - **Note on `drop-repo` with Spanner Omni:** Because Spanner Omni executes `DropDatabase` lazily in the background, `spannercg drop-repo` verifies that the wiped database is clean and retains an empty database shell (`graph: verified clean (<db> — empty database shell kept for re-index on Omni)`) so an immediate `spannercg index` on the same repo can re-index cleanly without racing a background drop.
-   - **Note for SpannerCG contributors:** Running the `*-omni.test.ts` integration suites against a local container (`SPANNERCG_OMNI_ENDPOINT=127.0.0.1:15000`) creates and drops only run-scoped temporary databases (`cg-*`) in `afterAll`, leaving your local `codegraph-registry` and indexed repos untouched.
+- A repo's graph can be up to 10 GB (1 GB on the Free plan). One stored value can be up to 2 MB, so the source of a larger file isn't stored.
+- Durable Objects bill for rows written, and each index entry counts as a row. The Free plan allows 100,000 rows a day, which a single medium-sized repo exceeds on its first index. The Paid plan includes 50 million a month. See [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+- Each repo's object lives in one place and handles one request at a time, so many engineers querying the same repo at once share its capacity.
 
 ## Documentation
 
@@ -414,7 +392,6 @@ The quick start above covers the main path. The guides cover the rest:
 - [Manage repos on the shared instance](repo-management.md): onboarding many repos, syncing from CI, dropping and re-adding a repo, the live dashboard, and troubleshooting. For the platform team.
 - [Use SpannerCG with your AI agent](using-spannercg.md): agent configuration, questions across repos, code search in the dashboard, and troubleshooting. For every engineer.
 - [SCIP build recipes](docs/examples/scip-build-recipes/README.md): how to build compiler-exact index artifacts in CI for each language.
-- [Deploy SpannerCG with Terraform](terraform/README.md): Infrastructure as Code for the shared Enterprise instance, catalog database, optional pre-created repo databases, IAM, keyless CI (Workload Identity Federation), and an optional Cloud Run + Cloud Scheduler sync job. For the platform team.
 
 ## Language support
 
@@ -431,9 +408,3 @@ Multi-language repos index into one graph across all their languages. Pass a sep
 Licensed under the [MIT License](LICENSE).
 
 SpannerCG is based on and derived from [CodeGraph](https://github.com/colbymchenry/codegraph) by Colby Mchenry, originally released under the MIT License. Both copyright notices are preserved in [LICENSE](LICENSE).
-
-## Security & Terms
-
-Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules).
-
-Use of Google Cloud Spanner is subject to the [Google Cloud Terms of Service](https://cloud.google.com/terms/).

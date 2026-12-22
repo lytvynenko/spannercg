@@ -1,9 +1,9 @@
 ---
 name: spannercg-setup
 description: >-
-  Walk the user through one-time SpannerCG setup for this machine: check Node.js
-  and Google Cloud credentials, connect to a shared Google Cloud Spanner
-  instance, and verify live connection via `spannercg_list_repos`. Use whenever
+  Walk the user through one-time SpannerCG setup for this machine: check Node.js,
+  connect to the team's SpannerCG Worker on Cloudflare, and verify the live
+  connection via `spannercg_list_repos`. Use whenever
   a SpannerCG tool reports the machine is not configured or connected, or when
   the user asks to set up, connect, or reconfigure SpannerCG.
 license: MIT
@@ -11,7 +11,7 @@ license: MIT
 
 # SpannerCG one-time setup
 
-Guide the user through connecting this machine to their SpannerCG backend. Run the steps in order and stop if a prerequisite is missing.
+Guide the user through connecting this machine to their SpannerCG Worker. Run the steps in order and stop if a prerequisite is missing.
 
 ## Step 1 — Check Node.js
 
@@ -21,70 +21,27 @@ node --version
 
 SpannerCG requires Node.js `>= 22.16.0` (or `>= 24.0.0`). If the version is older or `node` is missing, tell the user to upgrade (for example with `nvm install --lts` or `brew upgrade node`) and stop until it is available.
 
-## Step 2 — Choose the backend
+## Step 2 — Collect the connection details
 
-Ask the user which backend they are connecting to (unless they already told you):
-- **Shared Google Cloud Spanner instance** (most common for engineers — go to Step 3A).
-- **Local Spanner Omni container** on this machine (no GCP project needed — go to Step 3B).
+Ask the user for the **Worker URL** (for example `https://spannercg.example.workers.dev`) if they have not given it. Do not guess it. If their team has no Worker yet, point them to "Onboard repos as the platform team" in the SpannerCG README and stop.
 
-## Step 3A — Connect to a shared Google Cloud Spanner instance
+They also need a **read token**, from whoever deployed the Worker. **Never ask the user to paste the token into this chat**, and never put it in a command yourself: it is a password.
 
-1. **Check `gcloud` and Application Default Credentials (ADC):**
+## Step 3 — Connect
 
-   ```bash
-   gcloud --version >/dev/null 2>&1 && echo "GCLOUD_OK" || echo "GCLOUD_MISSING"
-   gcloud auth application-default print-access-token >/dev/null 2>&1 && echo "ADC_OK" || echo "ADC_MISSING"
-   ```
+Give the user this command to run in their own terminal. It asks for the token without showing it:
 
-   Never print raw access tokens.
-   - If `GCLOUD_MISSING`: point the user to https://cloud.google.com/sdk/docs/install and stop until installed.
-   - If `ADC_MISSING`: explain that a browser sign-in will open, then run `gcloud auth application-default login` (or `gcloud auth application-default login --no-launch-browser` in headless/SSH sessions).
+```bash
+npx -y github:lytvynenko/spannercg connect
+```
 
-2. **Collect connection details:**
-   Check the current default project so the user can confirm or override it:
+If their platform team uses a registry database other than the default `codegraph-registry`, they enter that name when asked.
 
-   ```bash
-   gcloud config get-value project 2>/dev/null
-   ```
+`connect` checks the URL and token against the Worker, then writes `~/.config/spannercg/config.json`, readable by the user only. If it fails:
 
-   Ask the user for:
-   - **Google Cloud project ID**
-   - **Spanner instance ID**
-   - **Registry database name** *(leave unset by default — only needed if your platform team provisioned the SpannerCG catalog database under a custom name instead of the default `codegraph-registry`, for example when sharing an existing instance or running multiple isolated catalogs)*
-
-   Do not guess the Spanner instance ID if the user has not provided it.
-
-3. **Save and verify the connection:**
-
-   ```bash
-   npx -y @google-cloud/spannercg@0.1.19 connect \
-     --project "<PROJECT_ID>" \
-     --instance "<INSTANCE_ID>"
-   ```
-
-   By default, omit `--registry-db` — SpannerCG uses the default catalog database (`codegraph-registry`) automatically. Only append `--registry-db "<REGISTRY_DB>"` when the platform team configured a custom catalog database name on the instance.
-
-   Passing `--project` and `--instance` runs non-interactively: it verifies read access against the Spanner registry, writes `~/.config/spannercg/config.json` (coordinates only, never credentials), and leaves your agent's plugin configuration untouched.
-
-   - **Sandboxed agents (such as Codex):** if the sandbox blocks writing to `~/.config/spannercg/config.json`, give the user the exact command above to run once in their own terminal.
-   - **Permission errors:** if `connect` reports `PERMISSION_DENIED`, tell the user to request `roles/spanner.databaseReader` on the Spanner instance from their platform team.
-
-## Step 3B — Connect to local Spanner Omni
-
-1. Verify a local Spanner Omni container is running (default loopback endpoint `localhost:15000`). If the user has not started one yet, share the setup command from the SpannerCG README:
-
-   ```bash
-   docker run -d --name spannercg-omni --network host --cpus=4 -v spannercg-omni:/spanner \
-     us-docker.pkg.dev/spanner-omni/images/spanner-omni:2026.r4-lts.1 start-single-server
-   ```
-
-2. Save the local Omni profile:
-
-   ```bash
-   npx -y @google-cloud/spannercg@0.1.19 setup --backend omni --reconfigure
-   ```
-
-   Pass `--endpoint <host:port>` if using a port other than `localhost:15000`.
+- **"rejected the token"**: the token was copied incompletely or has been replaced. Ask the platform team for the current one.
+- **"no registry database"**: the platform team has not run `spannercg setup` yet, or uses another registry name.
+- **"Could not reach"**: check the URL and the network.
 
 ## Step 4 — Verify live reload
 

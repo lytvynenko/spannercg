@@ -1,13 +1,13 @@
 {
   "name": "spannercg",
   "version": "0.1.19",
-  "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
+  "description": "Shared code graph on Cloudflare: verbatim source, call paths, and blast radius in one call.",
   "author": {
     "name": "The SpannerCG Authors",
-    "url": "https://github.com/cloudspannerecosystem/spannercg"
+    "url": "https://github.com/lytvynenko/spannercg"
   },
-  "homepage": "https://github.com/cloudspannerecosystem/spannercg#readme",
-  "repository": "https://github.com/cloudspannerecosystem/spannercg",
+  "homepage": "https://github.com/lytvynenko/spannercg#readme",
+  "repository": "https://github.com/lytvynenko/spannercg",
   "license": "MIT",
   "keywords": [
     "spanner",
@@ -19,13 +19,13 @@
   "mcpServers": "./.codex-plugin/.mcp.json",
   "interface": {
     "displayName": "SpannerCG",
-    "shortDescription": "Shared code graph on Cloud Spanner",
+    "shortDescription": "Shared code graph on Cloudflare",
     "developerName": "The SpannerCG Authors",
     "category": "Developer Tools",
     "capabilities": [
       "Read"
     ],
-    "websiteURL": "https://github.com/cloudspannerecosystem/spannercg",
+    "websiteURL": "https://github.com/lytvynenko/spannercg",
     "defaultPrompt": [
       "How does a request reach the database in this repository?",
       "Which repositories are available on our SpannerCG instance?",

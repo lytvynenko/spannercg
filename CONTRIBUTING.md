@@ -1,33 +1,16 @@
 # How to contribute
 
-We'd love to accept your patches and contributions to this project.
+Open a pull request against this fork for anything about the Cloudflare version. Changes that also apply to the
+Google Cloud version (languages, extraction, SCIP, agents) are better sent to
+[cloudspannerecosystem/spannercg](https://github.com/cloudspannerecosystem/spannercg), which has its own contributor
+agreement; this fork can then merge them.
 
-## Before you begin
+## Run the tests
 
-### Sign our Contributor License Agreement
+```bash
+npm ci && npm ci --prefix worker
+npm run build
+npm test
+```
 
-Contributions to this project must be accompanied by a
-[Contributor License Agreement](https://cla.developers.google.com/about) (CLA).
-You (or your employer) retain the copyright to your contribution; this simply
-gives us permission to use and redistribute your contributions as part of the
-project.
-
-If you or your current employer have already signed the Google CLA (even if it
-was for a different project), you probably don't need to do it again.
-
-Visit <https://cla.developers.google.com/> to see your current agreements or to
-sign a new one.
-
-### Review our community guidelines
-
-This project follows
-[Google's Open Source Community Guidelines](https://opensource.google/conduct/).
-
-## Contribution process
-
-### Code reviews
-
-All submissions, including submissions by project members, require review. We
-use GitHub pull requests for this purpose. Consult
-[GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
-information on using pull requests.
+The tests start their own local Worker, so they need Node.js 22.19 or later and no Cloudflare account.
