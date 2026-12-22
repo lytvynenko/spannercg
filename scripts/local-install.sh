@@ -25,8 +25,8 @@ BRANCH=$(git rev-parse --abbrev-ref HEAD)
 if [ "${1:-}" = "--undo" ]; then
   echo "→ unlinking ${PKG}"
   npm unlink -g "${PKG}" >/dev/null 2>&1 || true
-  echo "→ reinstalling published ${PKG}"
-  npm install -g "${PKG}"
+  echo "→ reinstalling from GitHub"
+  npm install -g "github:lytvynenko/spannercg"
   echo "done: global spannercg -> $(command -v spannercg)"
   exit 0
 fi

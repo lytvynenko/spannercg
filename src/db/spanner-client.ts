@@ -7,694 +7,322 @@
  */
 
 /**
- * Unified Spanner client factory and local Spanner Omni gRPC transport layer.
+ * Client for the SpannerCG Worker (`worker/`), which serves one SQLite
+ * database per Durable Object over HTTP.
  *
- * NOTE ON NODE.JS SPANNER OMNI SUPPORT:
- * The official `@google-cloud/spanner` Node.js SDK does not yet provide a
- * built-in Spanner Omni client mode (currently only the Java, Go, and Python
- * Spanner client libraries expose native `OMNI` connection options).
+ * It keeps the shape of the Spanner client the stores were written against:
+ * named `@params`, `IN UNNEST(@list)`, mutation groups, numeric gRPC status
+ * codes on errors. This file is the only one that knows the wire format.
  *
- * Until native Node.js Omni support lands upstream, this module is the sole
- * place in SpannerCG that imports `@google-cloud/spanner` and configures the
- * underlying `google-gax` / `@grpc/grpc-js` transport directly when
- * `profile.backend === 'omni'`:
- *   1. Loopback-only endpoint validation (`parseOmniEndpoint`) restricting
- *      plaintext connections to `localhost`, `127.0.0.0/8`, or `::1`
- *      (default port `15000`).
- *   2. Plaintext gRPC credentials (`grpc.credentials.createInsecure()`), which
- *      bypass Google Application Default Credentials (ADC) and OAuth token
- *      exchange completely for local unauthenticated Omni containers.
- *   3. Fixed Omni resource coordinates (`projectId: 'default'`,
- *      `instance: 'default'`) and `disableBuiltInMetrics: true` so
- *      `MetricsTracerFactory` never exports telemetry to Cloud Monitoring.
- *   4. Multiplexed session enforcement (`GOOGLE_CLOUD_SPANNER_MULTIPLEXED_SESSIONS`
- *      must not be `'false'`), as Spanner Omni supports multiplexed sessions only.
- *   5. Top-level `'grpc.enable_http_proxy': 0` channel option so corporate
- *      `http_proxy` / `https_proxy` environment variables never intercept local
- *      loopback gRPC traffic.
- *   6. Bounded 5-second `/grpc.health.v1.Health/Check` wire-format preflight
- *      (`ensureOmniHealthy`) cached once per `(host, port)` per process and
- *      automatically invalidated whenever an RPC fails with `UNAVAILABLE`
- *      (`recordOmniRpcError`).
+ * Transactions are optimistic. A transaction remembers every query it ran and
+ * the rows it saw; the Worker re-runs those queries at commit and refuses with
+ * ABORTED if any answer changed, and the transaction function starts over.
  */
 
+import { randomUUID } from 'crypto';
+import { Readable } from 'stream';
 import { CodeGraphPackageVersion } from '../mcp/version';
-import {
-  parseOmniEndpoint,
-  SpannerConfigError,
-  toConnectionProfile,
-  type SpannerConnectionProfile,
-} from './connection-profile';
+import { jitteredBackoffMs } from './batch-budget';
+import { formatSpannerBackendLabel, type SpannerConnectionProfile } from './connection-profile';
 
-export const PACKAGE_VERSION = CodeGraphPackageVersion;
-export const SPANNERCG_USER_AGENT = `spannercg/${PACKAGE_VERSION}`;
+export const SPANNERCG_USER_AGENT = `spannercg/${CodeGraphPackageVersion}`;
 
-export const DEFAULT_OMNI_HEALTH_TIMEOUT_MS = 5_000;
-export const DEFAULT_OMNI_HEALTH_CACHE_TTL_MS = 1_000;
+/** Written in place of a value, it becomes the server's time as ISO text. */
+export const COMMIT_TIMESTAMP = 'spanner.commit_timestamp()';
 
-// ---------------------------------------------------------------------------
-// Minimal structural types for @google-cloud/spanner
-// ---------------------------------------------------------------------------
+const Code = { UNKNOWN: 2, INVALID_ARGUMENT: 3, DEADLINE_EXCEEDED: 4, PERMISSION_DENIED: 7, ABORTED: 10, UNAVAILABLE: 14, UNAUTHENTICATED: 16 } as const;
 
-export interface SpannerMutationGroup {
-  insert(table: string, rows: object | object[]): void;
-  update(table: string, rows: object | object[]): void;
-  upsert(table: string, rows: object | object[]): void;
-  replace?(table: string, rows: object | object[]): void;
-  deleteRows(table: string, keys: Array<string | Array<string | number | Buffer>>): void;
-}
+const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_ATTEMPTS = 3;
+const MAX_TXN_ATTEMPTS = 10;
 
-export interface SpannerRwTransaction {
-  run(query: { sql: string; params?: Record<string, unknown>; json?: boolean }): Promise<[Array<Record<string, unknown>>]>;
-  insert(table: string, rows: Record<string, unknown> | Array<Record<string, unknown>>): void;
-  update(table: string, rows: Record<string, unknown> | Array<Record<string, unknown>>): void;
-  upsert(table: string, rows: Record<string, unknown> | Array<Record<string, unknown>>): void;
-  deleteRows(table: string, keys: Array<string | Array<string | number | Buffer>>): void;
-  commit(): Promise<unknown>;
-  end(): void;
-}
-
-export interface SpannerDatabase {
-  run(query: {
-    sql: string;
-    params?: Record<string, unknown>;
-    types?: Record<string, unknown>;
-    json?: boolean;
-    gaxOptions?: { timeout?: number };
-  }): Promise<[Array<Record<string, unknown>>]>;
-  runStream(query: {
-    sql: string;
-    params?: Record<string, unknown>;
-    types?: Record<string, unknown>;
-    json?: boolean;
-    gaxOptions?: { timeout?: number };
-  }): NodeJS.ReadableStream & { destroy(error?: Error): void };
-  table(name: string): {
-    upsert(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;
-    insert(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;
-    update(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;
-  };
-  batchWriteAtLeastOnce(groups: SpannerMutationGroup[]): NodeJS.ReadableStream;
-  create(options?: { schema?: string[]; extraStatements?: string[] }): Promise<[unknown, { promise(): Promise<unknown> }]>;
-  getMetadata?(): Promise<[Record<string, unknown>]>;
-  exists?(): Promise<[boolean]>;
-  delete(): Promise<unknown>;
-  close(): Promise<unknown>;
-  formattedName_?: string;
-  runTransactionAsync<T>(fn: (txn: SpannerRwTransaction) => Promise<T>): Promise<T>;
-}
-
-export interface SpannerInstance {
-  database(id: string, options?: Record<string, unknown>): SpannerDatabase;
-  createDatabase?(
-    name: string,
-    options?: { extraStatements?: string[]; schema?: string[] }
-  ): Promise<[SpannerDatabase, { promise(): Promise<unknown> }]>;
-  getMetadata?: () => Promise<[Record<string, unknown>]>;
-  exists?: () => Promise<[boolean]>;
-  getDatabases?: () => Promise<[Array<{ id?: string; formattedName_?: string }>]>;
-}
-
-export interface SpannerDatabaseAdminClient {
-  addSplitPoints(request: {
-    database: string;
-    splitPoints: Array<{
-      table?: string;
-      index?: string;
-      keys: Array<{ keyParts: { values: Array<{ stringValue: string }> } }>;
-    }>;
-  }): Promise<unknown>;
-}
-
-export interface SpannerClient {
-  readonly profile?: SpannerConnectionProfile;
-  instance(id: string): SpannerInstance;
-  getDatabaseAdminClient?(): SpannerDatabaseAdminClient;
-  close(): void;
-}
-
-export interface SpannerConstructorOptions {
-  projectId?: string;
-  apiEndpoint?: string;
-  port?: number;
-  sslCreds?: unknown;
-  disableBuiltInMetrics?: boolean;
-  userAgent?: string;
-  clientConfig?: Record<string, unknown>;
-  grpcOptions?: Record<string, unknown>;
-  [key: string]: unknown;
-}
-
-export interface SpannerModule {
-  Spanner: new (options?: SpannerConstructorOptions) => SpannerClient;
-  MutationGroup: new () => SpannerMutationGroup;
-  protos?: unknown;
-}
-
-// ---------------------------------------------------------------------------
-// Module loading & test injection
-// ---------------------------------------------------------------------------
-
-let injectedSpannerModule: SpannerModule | null = null;
-
-/**
- * Test hook to inject a fake `@google-cloud/spanner` module so unit tests can
- * inspect constructor options without opening network sockets.
- */
-export function __setSpannerModuleForTests(mod: SpannerModule | null): void {
-  injectedSpannerModule = mod;
-}
-
-export function isFakeSpannerModuleInjected(): boolean {
-  return injectedSpannerModule !== null;
-}
-
-export function loadSpannerModule(): SpannerModule {
-  if (injectedSpannerModule) return injectedSpannerModule;
-  /* v8 ignore start */
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return require('@google-cloud/spanner') as SpannerModule;
-  } catch (err) {
-    throw new Error(
-      'The Spanner backend requires the "@google-cloud/spanner" package. ' +
-      'Install it (npm install @google-cloud/spanner) and retry.',
-      { cause: err }
-    );
+/** A failed request, with the gRPC status code the stores branch on. */
+export class SpannerRequestError extends Error {
+  constructor(readonly code: number, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'SpannerRequestError';
   }
-  /* v8 ignore stop */
 }
 
-// ---------------------------------------------------------------------------
-// Wire-format /grpc.health.v1.Health/Check preflight & process cache
-// ---------------------------------------------------------------------------
+export type Row = Record<string, unknown>;
+type WireValue = string | number | null | { $b64: string } | { $now: true };
+type WireMutation =
+  | { op: 'insert' | 'update' | 'upsert'; table: string; rows: Array<Record<string, WireValue>> }
+  | { op: 'delete'; table: string; keys: WireValue[][] };
 
-export type OmniHealthFailureCode =
-  | 'NOT_SERVING'
-  | 'ECONNREFUSED'
-  | 'UNIMPLEMENTED'
-  | 'NON_GRPC'
-  | 'DEADLINE_EXCEEDED'
-  | 'UNAVAILABLE';
-
-export type OmniHealthResult =
-  | {
-      readonly ok: true;
-      readonly status: 'SERVING';
-      readonly endpoint: string;
-      readonly portWarning?: string;
-    }
-  | {
-      readonly ok: false;
-      readonly status: 'NOT_SERVING' | 'ERROR';
-      readonly code: OmniHealthFailureCode;
-      readonly endpoint: string;
-      readonly message: string;
-      readonly portWarning?: string;
-    };
-
-const healthyEndpoints = new Map<string, number>();
-const inFlightHealthChecks = new Map<
-  string,
-  { readonly timeoutMs: number; readonly promise: Promise<OmniHealthResult> }
->();
-
-/**
- * Return true if a health check failure or error indicates a connection-level
- * outage (stopped container, closed port, wrong service on port) rather than a
- * busy Spanner Omni instance (`DEADLINE_EXCEEDED` after TCP connect, or
- * `NOT_SERVING` during DDL / `DropDatabase` compaction).
- */
-export function isConnectionLevelHealthError(err: unknown): boolean {
-  const errObj = err as { omniHealthCode?: OmniHealthFailureCode; message?: string };
-  const code = errObj.omniHealthCode;
-  if (
-    code === 'ECONNREFUSED' ||
-    code === 'NON_GRPC' ||
-    code === 'UNIMPLEMENTED'
-  ) {
-    return true;
-  }
-  if (code === 'DEADLINE_EXCEEDED' || code === 'NOT_SERVING') {
-    return false;
-  }
-  return /ECONNREFUSED|No connection established|Failed to connect|UNIMPLEMENTED|not speaking HTTP\/2 gRPC/i.test(
-    String(errObj.message ?? err)
-  );
+export interface SpannerQuery {
+  sql: string;
+  params?: Record<string, unknown>;
+  /** Longest wait for the next piece of the answer. */
+  timeoutMs?: number;
 }
 
-/**
- * Decode protobuf wire-format `grpc.health.v1.HealthCheckResponse` (`ServingStatus status = 1;`).
- * Tag `0x08` (field 1, wire type 0 varint) followed by varint status:
- * 0 = UNKNOWN, 1 = SERVING, 2 = NOT_SERVING, 3 = SERVICE_UNKNOWN.
- */
-function decodeHealthCheckResponse(buf: Buffer): number {
-  return buf.length >= 2 && buf[0] === 0x08 ? buf[1]! : 0;
+function toWire(value: unknown): WireValue {
+  if (value === null || value === undefined) return null;
+  if (value === COMMIT_TIMESTAMP) return { $now: true };
+  if (typeof value === 'string' || typeof value === 'number') return value;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (value instanceof Uint8Array) return { $b64: Buffer.from(value).toString('base64') };
+  return JSON.stringify(value);
 }
 
-/**
- * Execute a single `/grpc.health.v1.Health/Check` unary RPC against a local
- * Spanner Omni endpoint with a bounded deadline (default 5s).
- */
-export async function checkOmniHealth(
-  endpointRaw: string,
-  opts?: number | { timeoutMs?: number }
-): Promise<OmniHealthResult> {
-  const parsed = parseOmniEndpoint(endpointRaw);
-  const timeoutMs =
-    typeof opts === 'number'
-      ? opts
-      : opts?.timeoutMs ?? DEFAULT_OMNI_HEALTH_TIMEOUT_MS;
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const grpc = require('google-gax').grpc as typeof import('@grpc/grpc-js');
-
-  const target = parsed.host === '::1' ? `[::1]:${parsed.port}` : `${parsed.host}:${parsed.port}`;
-  const client = new grpc.Client(target, grpc.credentials.createInsecure(), {
-    'grpc.enable_http_proxy': 0,
-  });
-
-  const warnSuffix = parsed.portWarning ? ` Note: ${parsed.portWarning}` : '';
-
-  return new Promise<OmniHealthResult>((resolve) => {
-    let settled = false;
-    const finish = (res: OmniHealthResult) => {
-      /* v8 ignore if -- @preserve */
-      if (settled) return;
-      settled = true;
-      client.close();
-      resolve(parsed.portWarning ? { ...res, portWarning: parsed.portWarning } : res);
-    };
-
-    /* v8 ignore start */
-    const timer = setTimeout(() => {
-      finish({
-        ok: false,
-        status: 'ERROR',
-        code: 'DEADLINE_EXCEEDED',
-        endpoint: parsed.normalized,
-        message:
-          `Timed out after ${timeoutMs}ms waiting for local Spanner Omni (omni @ ${parsed.normalized}) (DEADLINE_EXCEEDED). ` +
-          `Check that the local Spanner Omni container is running and responsive (\`docker ps\`, \`docker logs <container>\`).` +
-          warnSuffix,
-      });
-    }, timeoutMs + 100);
-    /* v8 ignore stop */
-
-    client.makeUnaryRequest(
-      '/grpc.health.v1.Health/Check',
-      (x: Buffer) => x,
-      (x: Buffer) => x,
-      Buffer.alloc(0),
-      new grpc.Metadata(),
-      { deadline: Date.now() + timeoutMs },
-      (err: (Error & { code?: number; details?: string }) | null, response?: Buffer) => {
-        clearTimeout(timer);
-        if (!err && response) {
-          const status = decodeHealthCheckResponse(response);
-          if (status === 1) {
-            finish({
-              ok: true,
-              status: 'SERVING',
-              endpoint: parsed.normalized,
-            });
-            return;
-          }
-          finish({
-            ok: false,
-            status: 'NOT_SERVING',
-            code: 'NOT_SERVING',
-            endpoint: parsed.normalized,
-            message:
-              `Local Spanner Omni (omni @ ${parsed.normalized}) is still starting up or unhealthy (NOT_SERVING). ` +
-              `Wait a few seconds and retry, or inspect container logs with \`docker logs <container>\`.` +
-              warnSuffix,
-          });
-          return;
-        }
-
-        const grpcCode = err!.code;
-        const details = String(err!.details || err!.message);
-
-        if (grpcCode === 12 || /UNIMPLEMENTED/i.test(details)) {
-          finish({
-            ok: false,
-            status: 'ERROR',
-            code: 'UNIMPLEMENTED',
-            endpoint: parsed.normalized,
-            message:
-              `Endpoint ${parsed.normalized} (omni @ ${parsed.normalized}) answered gRPC but does not implement grpc.health.v1.Health/Check (UNIMPLEMENTED) — wrong service on port ${parsed.port}. ` +
-              `Spanner Omni always enables gRPC Health on its gRPC port (default 15000).` +
-              warnSuffix,
-          });
-          return;
-        }
-
-        if (/Protocol error|NGHTTP2|Expected HTTP\/2|HPE_|Parse Error/i.test(details)) {
-          finish({
-            ok: false,
-            status: 'ERROR',
-            code: 'NON_GRPC',
-            endpoint: parsed.normalized,
-            message:
-              `Endpoint ${parsed.normalized} (omni @ ${parsed.normalized}) is not speaking HTTP/2 gRPC (non-gRPC service on port ${parsed.port}). ` +
-              `Use Spanner Omni's gRPC port (default 15000).` +
-              warnSuffix,
-          });
-          return;
-        }
-
-        if (/ECONNREFUSED|No connection established|Failed to connect/i.test(details)) {
-          finish({
-            ok: false,
-            status: 'ERROR',
-            code: 'ECONNREFUSED',
-            endpoint: parsed.normalized,
-            message:
-              `Could not connect to local Spanner Omni (omni @ ${parsed.normalized}) (ECONNREFUSED). ` +
-              `Make sure the local Spanner Omni Docker container is running (\`docker ps\`), or if you just started the container (\`docker run -d ...\`), wait a few seconds for port ${parsed.port} to open and retry.` +
-              warnSuffix,
-          });
-          return;
-        }
-
-        if (grpcCode === 4 || /DEADLINE_EXCEEDED|Deadline exceeded/i.test(details)) {
-          finish({
-            ok: false,
-            status: 'ERROR',
-            code: 'DEADLINE_EXCEEDED',
-            endpoint: parsed.normalized,
-            message:
-              `Timed out after ${timeoutMs}ms waiting for local Spanner Omni (omni @ ${parsed.normalized}) (DEADLINE_EXCEEDED). ` +
-              `Check that the local Spanner Omni container is running and responsive (\`docker ps\`, \`docker logs <container>\`).` +
-              warnSuffix,
-          });
-          return;
-        }
-
-        /* v8 ignore start */
-        finish({
-          ok: false,
-          status: 'ERROR',
-          code: 'UNAVAILABLE',
-          endpoint: parsed.normalized,
-          message:
-            `Could not reach local Spanner Omni (omni @ ${parsed.normalized}): ${details}. ` +
-            `Check that the local Spanner Omni Docker container is running (\`docker ps\`).` +
-            warnSuffix,
-        });
-        /* v8 ignore stop */
-      }
-    );
-  });
-}
-
-/**
- * Invalidate the process-level Omni health cache (all endpoints when `endpointRaw`
- * is omitted, or a single normalized `(host, port)`).
- */
-export function invalidateOmniHealthCache(endpointRaw?: string): void {
-  if (!endpointRaw) {
-    healthyEndpoints.clear();
-    inFlightHealthChecks.clear();
-    return;
-  }
-  const { normalized } = parseOmniEndpoint(endpointRaw);
-  healthyEndpoints.delete(normalized);
-  inFlightHealthChecks.delete(normalized);
-}
-
-/**
- * Ensure the given Omni endpoint has passed `/grpc.health.v1.Health/Check` in
- * this process (cached per `(host, port)` with a `1_000ms` TTL via
- * `DEFAULT_OMNI_HEALTH_CACHE_TTL_MS`, or until invalidated by an `UNAVAILABLE`
- * RPC failure or bypassed via `{ force: true }`). Concurrent callers share a
- * single in-flight probe per endpoint. Throws an `Error` with `code: 14` (or
- * `4` on deadline exceeded) if unhealthy.
- */
-export async function ensureOmniHealthy(
-  endpointRaw: string,
-  opts?: number | { timeoutMs?: number; force?: boolean }
-): Promise<OmniHealthResult> {
-  const normalizedOpts = typeof opts === 'number' ? { timeoutMs: opts } : opts;
-  const { normalized } = parseOmniEndpoint(endpointRaw);
-  const cachedAt = healthyEndpoints.get(normalized);
-  if (
-    !normalizedOpts?.force &&
-    cachedAt !== undefined &&
-    Date.now() - cachedAt < DEFAULT_OMNI_HEALTH_CACHE_TTL_MS
-  ) {
-    return { ok: true, status: 'SERVING', endpoint: normalized };
-  }
-
-  const effectiveTimeoutMs = normalizedOpts?.timeoutMs ?? DEFAULT_OMNI_HEALTH_TIMEOUT_MS;
-  const existing = inFlightHealthChecks.get(normalized);
-  let pending: Promise<OmniHealthResult>;
-  if (existing && existing.timeoutMs >= effectiveTimeoutMs) {
-    pending = existing.promise;
-  } else {
-    const promise = checkOmniHealth(normalized, { timeoutMs: effectiveTimeoutMs }).finally(() => {
-      if (inFlightHealthChecks.get(normalized)?.promise === promise) {
-        inFlightHealthChecks.delete(normalized);
-      }
+/** Named parameters → SQLite's numbered ones. A list travels as one JSON
+ *  parameter, which keeps queries clear of SQLite's 100-parameter limit. */
+export function bindQuery(sql: string, params: Record<string, unknown> = {}): { sql: string; params: WireValue[] } {
+  const names: string[] = [];
+  const text = sql
+    .replace(/\bUNNEST\((@\w+)\)/g, '(SELECT value FROM json_each($1))')
+    .replace(/@(\w+)/g, (_, name: string) => {
+      if (!(name in params)) throw new Error(`Missing query parameter @${name}`);
+      if (!names.includes(name)) names.push(name);
+      return `?${names.indexOf(name) + 1}`;
     });
-    inFlightHealthChecks.set(normalized, { timeoutMs: effectiveTimeoutMs, promise });
-    pending = promise;
+  return { sql: text, params: names.map((n) => toWire(params[n])) };
+}
+
+/** Buffered writes that apply together or not at all. */
+export class SpannerMutationGroup {
+  readonly mutations: WireMutation[] = [];
+
+  insert(table: string, rows: Row | Row[]): void {
+    this.write('insert', table, rows);
+  }
+  update(table: string, rows: Row | Row[]): void {
+    this.write('update', table, rows);
+  }
+  upsert(table: string, rows: Row | Row[]): void {
+    this.write('upsert', table, rows);
+  }
+  deleteRows(table: string, keys: Array<string | Array<string | number | Buffer>>): void {
+    this.mutations.push({ op: 'delete', table, keys: keys.map((k) => (Array.isArray(k) ? k : [k]).map(toWire)) });
   }
 
-  const res = await pending;
-  if (res.ok) {
-    healthyEndpoints.set(normalized, Date.now());
-    return res;
+  private write(op: 'insert' | 'update' | 'upsert', table: string, rows: Row | Row[]): void {
+    this.mutations.push({
+      op,
+      table,
+      rows: (Array.isArray(rows) ? rows : [rows]).map((row) =>
+        Object.fromEntries(Object.entries(row).map(([k, v]) => [k, toWire(v)]))
+      ),
+    });
+  }
+}
+
+export class SpannerRwTransaction extends SpannerMutationGroup {
+  private readonly reads: Array<{ sql: string; params: WireValue[]; rows: unknown[][] }> = [];
+  /** Server clock at the latest read, in ms. */
+  now = 0;
+
+  constructor(private readonly db: SpannerDatabase) {
+    super();
   }
 
-  healthyEndpoints.delete(normalized);
-  const err = Object.assign(new Error(res.message), {
-    code: res.code === 'DEADLINE_EXCEEDED' ? 4 : 14,
-    omniHealthCode: res.code,
-    endpoint: normalized,
+  async run(query: SpannerQuery): Promise<[Row[]]> {
+    const bound = bindQuery(query.sql, query.params);
+    const answer = await this.db.fetchRows(bound, query.timeoutMs);
+    this.now = answer.now;
+    this.reads.push({ ...bound, rows: answer.rows });
+    return [toObjects(answer.columns, answer.rows)];
+  }
+
+  async commit(): Promise<void> {
+    await this.db.commit(this.mutations, this.reads);
+  }
+}
+
+function toObjects(columns: string[], rows: unknown[][]): Row[] {
+  return rows.map((row) => {
+    const out: Row = {};
+    for (let i = 0; i < columns.length; i++) out[columns[i]!] = row[i];
+    return out;
   });
-  throw err;
 }
 
-function isUnavailableLikeError(err: unknown): boolean {
-  const errObj = err as { code?: number; grpcCode?: number; message?: string };
-  if (errObj.code === 14 || errObj.grpcCode === 14) return true;
-  return /UNAVAILABLE|ECONNREFUSED|ECONNRESET|socket hang up|RST_STREAM/i.test(
-    String(errObj.message ?? err)
-  );
-}
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const codeOf = (err: unknown): number | undefined => (err as { code?: number }).code;
 
-/**
- * Record an RPC error from an Omni client; if the error is `UNAVAILABLE` or a
- * broken local socket, invalidates the cached health check for `endpoint` so
- * the next operation re-runs `/grpc.health.v1.Health/Check`.
- */
-export function recordOmniRpcError(endpointRaw: string, err: unknown): void {
-  if (isUnavailableLikeError(err)) {
-    invalidateOmniHealthCache(endpointRaw);
+/** One database on the Worker. Holds no connection, so there is nothing to close. */
+export class SpannerDatabase {
+  constructor(
+    private readonly profile: SpannerConnectionProfile,
+    private readonly name: string
+  ) {}
+
+  async run(query: SpannerQuery): Promise<[Row[]]> {
+    const { columns, rows } = await this.fetchRows(bindQuery(query.sql, query.params), query.timeoutMs);
+    return [toObjects(columns, rows)];
   }
-}
 
-/**
- * Profile-level health gate for owned store and preflight code: when `profile`
- * targets local Spanner Omni (and no fake Spanner module is injected for unit
- * tests), runs `ensureOmniHealthy(profile.endpoint, opts)`. Fails fast ONLY on
- * connection-level failures (`ECONNREFUSED`, `"No connection established"`,
- * `NON_GRPC`, `UNIMPLEMENTED`). Treats `DEADLINE_EXCEEDED` (TCP open, no reply)
- * and `NOT_SERVING` as "busy" so the caller proceeds with the Spanner RPC under
- * its own deadline without caching the endpoint as healthy.
- */
-export async function ensureProfileHealthy(
-  profile: SpannerConnectionProfile,
-  opts?: { timeoutMs?: number }
-): Promise<void> {
-  if (profile.backend === 'omni' && !isFakeSpannerModuleInjected()) {
+  /** Rows as they arrive, for results too large to hold. */
+  runStream(query: SpannerQuery): Readable {
+    const parts = this.stream(bindQuery(query.sql, query.params), query.timeoutMs);
+    return Readable.from(
+      (async function* () {
+        let columns: string[] = [];
+        for await (const part of parts) {
+          if (Array.isArray(part)) yield* toObjects(columns, part);
+          else columns = part.columns;
+        }
+      })()
+    );
+  }
+
+  /** Whole answer, asked again when the connection or the object drops. */
+  async fetchRows(
+    query: { sql: string; params: WireValue[] },
+    timeoutMs?: number
+  ): Promise<{ columns: string[]; now: number; rows: unknown[][] }> {
+    return retryUnavailable(async () => {
+      let head = { columns: [] as string[], now: 0 };
+      const rows: unknown[][] = [];
+      for await (const part of this.stream(query, timeoutMs)) {
+        if (Array.isArray(part)) for (const row of part) rows.push(row);
+        else head = part;
+      }
+      return { ...head, rows };
+    });
+  }
+
+  /** Apply groups independently of each other; emits `{indexes, status}`. */
+  batchWriteAtLeastOnce(groups: SpannerMutationGroup[]): Readable {
+    const send = async (): Promise<Array<{ indexes: number[]; status: { code: number; message?: string } }>> => {
+      const body = { groups: groups.map((g) => g.mutations) };
+      return ((await this.send('POST', 'batch', body)) as { results: [] }).results;
+    };
+    return Readable.from((async function* () { yield* await send(); })());
+  }
+
+  async runTransactionAsync<T>(fn: (txn: SpannerRwTransaction) => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn(new SpannerRwTransaction(this));
+      } catch (err) {
+        if (codeOf(err) !== Code.ABORTED || attempt >= MAX_TXN_ATTEMPTS) throw err;
+        await sleep(jitteredBackoffMs(attempt, 25, 0.5));
+      }
+    }
+  }
+
+  /** Apply the mutations if `reads` still hold. Safe to send again: the Worker
+   *  applies one id once. */
+  async commit(
+    mutations: WireMutation[],
+    reads: Array<{ sql: string; params: WireValue[]; rows: unknown[][] }> = []
+  ): Promise<void> {
+    const body = { id: randomUUID(), reads, mutations };
+    await retryUnavailable(() => this.send('POST', 'commit', body));
+  }
+
+  async create(ddl: string[]): Promise<void> {
+    await this.send('POST', 'create', { ddl });
+  }
+
+  async delete(): Promise<void> {
+    await this.send('DELETE', '');
+  }
+
+  private async send(method: string, action: string, body?: unknown): Promise<unknown> {
+    const timeoutMs = Number(process.env.SPANNERCG_WRITE_DEADLINE_MS) || DEFAULT_TIMEOUT_MS;
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
-      await ensureOmniHealthy(profile.endpoint, opts);
+      const res = await this.request(method, action, body, signal);
+      return await res.json();
     } catch (err) {
-      if (isConnectionLevelHealthError(err)) {
-        throw err;
-      }
+      throw this.asRequestError(err, signal, timeoutMs);
     }
   }
-}
 
-/**
- * Profile-level RPC error hook: when `profile` targets local Spanner Omni,
- * invalidates the cached health check on `UNAVAILABLE` / broken socket errors.
- */
-export function recordProfileRpcError(profile: SpannerConnectionProfile, err: unknown): void {
-  if (profile.backend === 'omni') {
-    recordOmniRpcError(profile.endpoint, err);
-  }
-}
-
-/**
- * Guard an in-flight Spanner RPC against a local Spanner Omni container that
- * stops mid-session while `google-gax` is stuck in `UNAVAILABLE` retry backoff
- * up to `RPC_TIMEOUT_MS` (120s). If `op()` takes longer than 1.2s on an Omni
- * profile, probes `ensureOmniHealthy(profile.endpoint, { force: true, timeoutMs: 1_500 })`
- * and fails fast ONLY on connection-level failures (`ECONNREFUSED`,
- * `"No connection established"`, `NON_GRPC`, `UNIMPLEMENTED`). When Omni is
- * merely busy (`DEADLINE_EXCEEDED` or `NOT_SERVING`), keeps waiting for `op()`
- * and re-probes periodically.
- */
-export async function withOmniHealthWatch<T>(
-  profile: SpannerConnectionProfile,
-  op: () => Promise<T>
-): Promise<T> {
-  if (profile.backend !== 'omni' || isFakeSpannerModuleInjected()) {
-    return op();
-  }
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    let timer!: ReturnType<typeof setTimeout>;
-
-    const scheduleProbe = (delayMs: number) => {
-      /* v8 ignore if -- @preserve */
-      if (settled) return;
-      const nextDelayMs = Math.min(5_000, Math.round(delayMs * 1.75));
-      timer = setTimeout(() => {
-        /* v8 ignore if -- @preserve */
-        if (settled) return;
-        ensureOmniHealthy(profile.endpoint, { force: true, timeoutMs: 1_500 }).then(
-          () => {
-            scheduleProbe(nextDelayMs);
-          },
-          (healthErr) => {
-            /* v8 ignore if -- @preserve */
-            if (settled) return;
-            if (isConnectionLevelHealthError(healthErr)) {
-              settled = true;
-              reject(healthErr);
-              return;
-            }
-            // Busy (DEADLINE_EXCEEDED or NOT_SERVING): keep waiting for op()
-            // and re-probe with gentle backoff (capped at 5s).
-            scheduleProbe(nextDelayMs);
-          }
-        );
-      }, delayMs);
-      timer.unref();
-    };
-
-    scheduleProbe(1_200);
-
-    op().then(
-      (val) => {
-        /* v8 ignore if -- @preserve */
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        /* v8 ignore if -- @preserve */
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
+  /** `{columns, now}` first, then arrays of rows. Throws unless the answer
+   *  ends with the Worker's `done` line. */
+  private async *stream(
+    query: { sql: string; params: WireValue[] },
+    timeoutMs = DEFAULT_TIMEOUT_MS
+  ): AsyncGenerator<{ columns: string[]; now: number } | unknown[][]> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await this.request('POST', 'query', query, controller.signal);
+      const decoder = new TextDecoder();
+      let pending = '';
+      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        timer.refresh();
+        const lines = (pending + decoder.decode(chunk, { stream: true })).split('\n');
+        pending = lines.pop()!;
+        for (const line of lines) {
+          const part = JSON.parse(line) as
+            | unknown[][]
+            | { columns: string[]; now: number }
+            | { done: true }
+            | { error: { code: number; message: string } };
+          if (Array.isArray(part) || 'columns' in part) yield part;
+          else if ('done' in part) return;
+          else throw new SpannerRequestError(part.error.code, part.error.message);
+          timer.refresh(); // the consumer's own time does not count
+        }
       }
-    );
-  });
-}
-
-// ---------------------------------------------------------------------------
-// GAX clientConfig (write deadlines for Commit and BatchWrite)
-// ---------------------------------------------------------------------------
-
-function writeDeadlineMethods(): Record<string, unknown> {
-  const ms = Math.max(1_000, Number(process.env.SPANNERCG_WRITE_DEADLINE_MS ?? 120_000) || 120_000);
-  return {
-    Commit: { timeout_millis: ms },
-    BatchWrite: { timeout_millis: ms },
-  };
-}
-
-function buildWriteDeadlineClientConfig(): Record<string, unknown> {
-  return {
-    interfaces: {
-      'google.spanner.v1.Spanner': {
-        methods: writeDeadlineMethods(),
-      },
-    },
-  };
-}
-
-export interface CreateSpannerClientOptions {
-  mod?: SpannerModule;
-  env?: NodeJS.ProcessEnv;
-}
-
-/**
- * Construct a `@google-cloud/spanner` client from a validated
- * `SpannerConnectionProfile`.
- */
-export function createSpannerClient(
-  profileInput: SpannerConnectionProfile | { backend: 'omni'; endpoint: string; project?: 'default'; instance?: 'default' },
-  opts?: CreateSpannerClientOptions
-): SpannerClient {
-  const env = opts?.env ?? process.env;
-  const mod = opts?.mod ?? loadSpannerModule();
-  const profile = toConnectionProfile(profileInput);
-
-  if (profile.backend === 'omni') {
-    const muxEnv = env.GOOGLE_CLOUD_SPANNER_MULTIPLEXED_SESSIONS?.trim().toLowerCase();
-    if (muxEnv === 'false') {
-      throw new SpannerConfigError(
-        'Spanner Omni supports multiplexed sessions only; unset GOOGLE_CLOUD_SPANNER_MULTIPLEXED_SESSIONS (or set it to "true").'
-      );
+      throw new SpannerRequestError(Code.UNAVAILABLE, 'The answer was cut off');
+    } catch (err) {
+      throw this.asRequestError(err, controller.signal, timeoutMs);
+    } finally {
+      clearTimeout(timer);
+      controller.abort(); // a consumer that stops early must not leave the download running
     }
+  }
 
-    const parsed = parseOmniEndpoint(profile.endpoint);
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const gax = require('google-gax') as { grpc: { credentials: { createInsecure(): unknown } } };
-
-    // google-gax builds the gRPC target string as `${servicePath}:${port}`
-    // (node_modules/google-gax/build/src/grpc.js). IPv6 loopback must be
-    // bracketed (`[::1]`) so `@grpc/grpc-js` splitHostPort parses `[::1]:15000`
-    // into host `::1` and port `15000`.
-    const apiEndpoint = parsed.host === '::1' ? '[::1]' : parsed.host;
-
-    const client = new mod.Spanner({
-      projectId: 'default',
-      apiEndpoint,
-      port: parsed.port,
-      sslCreds: gax.grpc.credentials.createInsecure(),
-      disableBuiltInMetrics: true,
-      userAgent: SPANNERCG_USER_AGENT,
-      clientConfig: buildWriteDeadlineClientConfig(),
-      // Corporate environments often export http_proxy / https_proxy, which
-      // would otherwise route plaintext loopback gRPC through an HTTP proxy.
-      'grpc.enable_http_proxy': 0,
+  private async request(method: string, action: string, body: unknown, signal: AbortSignal): Promise<Response> {
+    const path = `/v1/db/${encodeURIComponent(this.name)}${action && `/${action}`}`;
+    const res = await fetch(this.profile.url + path, {
+      method,
+      headers: {
+        authorization: `Bearer ${this.profile.token}`,
+        'content-type': 'application/json',
+        'user-agent': SPANNERCG_USER_AGENT,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'manual', // the token is for this host only
+      signal,
     });
-    (client as { profile?: SpannerConnectionProfile }).profile = profile;
-    return client;
+    if (res.ok) return res;
+    const text = await res.text();
+    try {
+      const { error } = JSON.parse(text) as { error: { code: number; message: string } };
+      throw new SpannerRequestError(error.code, error.message);
+    } catch (err) {
+      if (err instanceof SpannerRequestError) throw err;
+    }
+    // Not the Worker's own answer: Cloudflare's edge, a login page, another site.
+    const code =
+      res.status === 429 || res.status >= 500 ? Code.UNAVAILABLE
+        : res.status === 401 ? Code.UNAUTHENTICATED
+          : res.status === 403 ? Code.PERMISSION_DENIED
+            : res.status === 413 ? Code.INVALID_ARGUMENT
+              : Code.UNKNOWN;
+    throw new SpannerRequestError(code, `${this.label} answered HTTP ${res.status}, not as a SpannerCG Worker`);
   }
 
-  const client = new mod.Spanner({
-    ...(profile.project ? { projectId: profile.project } : {}),
-    userAgent: SPANNERCG_USER_AGENT,
-    clientConfig: buildWriteDeadlineClientConfig(),
-  });
-  (client as { profile?: SpannerConnectionProfile }).profile = profile;
-  return client;
+  private asRequestError(err: unknown, signal: AbortSignal, timeoutMs: number): Error {
+    if (err instanceof SpannerRequestError) return err;
+    if (signal.aborted) {
+      return new SpannerRequestError(Code.DEADLINE_EXCEEDED, `${this.label} did not answer within ${timeoutMs}ms`);
+    }
+    // fetch hides the reason ("fetch failed") in `cause`.
+    const cause = (err as { cause?: { code?: string; message?: string } }).cause;
+    const reason = cause?.code || cause?.message || (err instanceof Error ? err.message : String(err));
+    return new SpannerRequestError(Code.UNAVAILABLE, `Could not reach ${this.label}: ${reason}`, { cause: err });
+  }
+
+  private get label(): string {
+    return formatSpannerBackendLabel(this.profile);
+  }
 }
 
-/**
- * Convenience wrapper accepting a pre-loaded `SpannerModule` and coordinate
- * fields, routing through `createSpannerClient`.
- */
-export function loadSpannerClient(
-  mod: SpannerModule,
-  gcpProjectId?: string,
-  endpoint?: string
-): SpannerClient {
-  const profile = toConnectionProfile(
-    endpoint
-      ? { backend: 'omni', endpoint }
-      : { backend: 'cloud', instance: 'default', project: gcpProjectId }
-  );
-  return createSpannerClient(profile, { mod });
+async function retryUnavailable<T>(work: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await work();
+    } catch (err) {
+      if (codeOf(err) !== Code.UNAVAILABLE || attempt >= MAX_ATTEMPTS) throw err;
+      await sleep(jitteredBackoffMs(attempt, 200));
+    }
+  }
 }
-

@@ -21,18 +21,11 @@
 
 // ── Instance level (the fleet home) ─────────────────────────────────────────
 
-import type { SpannerBackendKind } from '../db/connection-profile';
 
 export interface InstanceSummary {
-  backend: SpannerBackendKind;
-  endpoint?: string | null;
-  project: string | null;
-  instance: string;
+  /** The Worker's host. */
+  label: string;
   registryDatabase: string;
-  /** Enterprise / Standard / OMNI / unknown — the product requires Enterprise
-   *  on Cloud or Spanner Omni locally; the portal surfaces it at a glance. */
-  edition: string | null;
-  processingUnits: number | null;
   /** Rollup across all repos (sum of each repo's stamped totals). */
   repoCount: number;
   totalNodes: number;

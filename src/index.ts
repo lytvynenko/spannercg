@@ -40,7 +40,6 @@ import { SqliteStore } from './db/sqlite-store';
 import { SpannerStore } from './db/spanner-store';
 import { type SpannerBackendConfig } from './db/spanner-config';
 import { formatSpannerBackendLabel } from './db/connection-profile';
-import { SpannerBackendError } from './errors';
 import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError } from './db/attach-resolver';
 import { pushGraphToSpanner, PushResult, openOrCreateSpannerStore } from './db/spanner-push';
 import { assertScipRunPolicy, ScipGuardError, isScipGuardError } from './db/scip-guard';
@@ -2050,13 +2049,7 @@ export class CodeGraph {
     if (typeof s.getFileContents !== 'function') return new Map();
     try {
       return await s.getFileContents(paths);
-    } catch (err) {
-      if (
-        err instanceof SpannerBackendError &&
-        Boolean((err as { omniHealthCode?: unknown }).omniHealthCode)
-      ) {
-        throw err;
-      }
+    } catch {
       return new Map();
     }
   }
@@ -2332,7 +2325,7 @@ export class CodeGraph {
     const target = await resolveWriterTarget(this.projectRoot);
     if (!target) {
       throw new Error(
-        'No Spanner backend configured — run `spannercg setup` on this machine (or set SPANNERCG_SPANNER_INSTANCE + SPANNERCG_SPANNER_DATABASE, or SPANNERCG_SPANNER_BACKEND=omni), and bind the repo with `spannercg index`.'
+        'No shared instance configured — run `spannercg setup` on this machine (or set SPANNERCG_URL and SPANNERCG_TOKEN), and bind the repo with `spannercg index`.'
       );
     }
     const cfg = target.cfg;

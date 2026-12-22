@@ -11,7 +11,7 @@
  *
  * `GraphStore` is the seam between the query/serve path (graph traversal,
  * context building, MCP tools, the SpannerCG facade's read APIs) and the
- * storage backend. It is async because network backends (Cloud Spanner) are
+ * storage backend. It is async because network backends (the Cloudflare Worker) are
  * Promise-based end-to-end; the SQLite implementation (`SqliteStore`) wraps
  * the existing synchronous `QueryBuilder` in resolved Promises.
  *

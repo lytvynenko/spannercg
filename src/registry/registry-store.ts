@@ -7,42 +7,24 @@
  */
 
 /**
- * RegistryStore — the registry database's data plane (registry design §2 +
- * §4.1 step 7; phase 2 of the implementation plan).
+ * RegistryStore — the registry database's data plane: the repo directory, the
+ * cross-repo symbol layer, and reads over the job ledger (written by
+ * job-ledger.ts).
  *
- * Write model: BatchWrite, ONE MUTATION GROUP PER FILE — the group deletes
- * the file's old symbol rows, inserts the new ones, and upserts the file's
- * `registry_files` receipt, atomically as a unit (a receipt never exists
- * without its data). At-least-once + delete-then-insert of identical content
- * = idempotent replay. NOTE one deliberate deviation from the design text:
- * the Node client's MutationGroup deletes by KEYS, not ranges, so the push
- * pre-reads the changed files' existing symbol keys in one interleave-local
- * query and deletes them explicitly — same semantics as the blind range
- * delete, one extra read per push. Revisit only if that read ever shows up
- * in a profile.
- *
- * The ledger tables exist in the schema but have NO writers here — phase 3
- * owns them. `beforeRequest` is the fenced-read seam phase 3 fills in.
+ * Write model: ONE GROUP PER FILE — it deletes the file's stale symbol rows,
+ * upserts the current ones, and upserts the file's `registry_files` receipt,
+ * as a unit (a receipt never exists without its data). Sending a group twice
+ * gives the same rows, so a push can be retried freely.
  */
 import * as fs from 'fs';
 import * as path from 'path';
 import {
-  createSpannerClient,
-  ensureProfileHealthy,
-  loadSpannerModule,
-  recordProfileRpcError,
-  withOmniHealthWatch,
-  type SpannerClient,
-  type SpannerDatabase,
-  type SpannerModule,
-  type SpannerMutationGroup,
+  COMMIT_TIMESTAMP,
+  SpannerDatabase,
+  SpannerMutationGroup,
   type SpannerRwTransaction,
 } from '../db/spanner-client';
-import {
-  toConnectionProfile,
-  type SpannerBackendKind,
-  type SpannerConnectionProfile,
-} from '../db/connection-profile';
+import type { SpannerConnectionProfile } from '../db/connection-profile';
 import {
   chunkByBudget,
   resolveByteBudget,
@@ -63,11 +45,7 @@ import {
  */
 export const PENDING_RECEIPT_FINGERPRINT = '__pending__';
 
-// Exact Spanner mutation counts measured via `returnCommitStats: true`:
-// - symbol_defs upsert: 11 (7 base cols + 4 defs_by_symbol index cols)
-// - symbol_refs upsert: 14 (9 base cols + 5 refs_by_symbol index cols)
-// - symbol_defs / symbol_refs delete: 2 (1 base key + 1 index key)
-// - registry_files upsert/delete: 3 (3 base cols)
+// Rough relative cost of each write, for bounding the size of one group.
 const MODS_PER_DEF_UPSERT = 11;
 const MODS_PER_REF_UPSERT = 14;
 const MODS_PER_DEF_DELETE = 2;
@@ -75,10 +53,9 @@ const MODS_PER_REF_DELETE = 2;
 const MODS_PER_RECEIPT = 3;
 
 /**
- * Resolve the per-`MutationGroup` mutation budget for registry pushes, clamped
- * to `[100, 60_000]` (Spanner's hard server limit is `80,000` mutations per
- * group including secondary-index writes). The `100` floor is a test hook
- * allowing deterministic receipt-last split testing on small fixtures.
+ * Largest write group for registry pushes, in the units above. Keeps a
+ * symbol-dense generated file from becoming one oversized request. The `100`
+ * floor is a test hook for splitting small fixtures.
  */
 export function resolveRegistryMaxGroupMods(env: NodeJS.ProcessEnv = process.env): number {
   const DEFAULT = 40_000;
@@ -89,13 +66,9 @@ export function resolveRegistryMaxGroupMods(env: NodeJS.ProcessEnv = process.env
   return Math.min(60_000, Math.max(100, Math.trunc(n)));
 }
 
-export interface RegistryConfig {
-  backend: SpannerBackendKind;
-  gcpProjectId?: string;
-  instance: string;
-  /** Default follows the design convention. */
+export interface RegistryConfig extends SpannerConnectionProfile {
+  /** Defaults to {@link REGISTRY_DEFAULT_DATABASE}. */
   database?: string;
-  endpoint?: string;
 }
 
 export interface RegistryFileBundle {
@@ -105,8 +78,7 @@ export interface RegistryFileBundle {
   refs: Array<{ symbolHash: Buffer; symbolNorm: string; symbolFull: string; edgeKind: string; nodeId: string; occCount: number; firstLine: number | null }>;
 }
 
-/** Raw `repos` row as the portal reads it (Spanner JSON mode: timestamps are
- *  ISO strings, ARRAY<STRING> is a JS array). */
+/** `repos` row as the portal reads it. Timestamps are ISO strings. */
 export interface RegistryRepoRow {
   repo_id: string;
   git_remote: string | null;
@@ -167,9 +139,19 @@ export function getRegistrySchemaDDL(): string[] {
     .filter((s) => s.length > 0);
 }
 
-/** RPC deadline for reads — same rationale as the graph store: a wedged
- *  stream must never park a push forever. */
+/** Longest wait for a read, so a wedged one never parks a push forever. */
 const READ_TIMEOUT_MS = 60_000;
+
+const REPO_COLS =
+  'repo_id, git_remote, default_branch, graph_database, languages, head_sha, ' +
+  'extractor_version, artifact_policy, writer_epoch, active_job_id, updated_at';
+
+/** `languages` is stored as JSON text. */
+type RawRepoRow = Omit<RegistryRepoRow, 'languages'> & { languages: string | null };
+
+function toRepoRow(row: RawRepoRow): RegistryRepoRow {
+  return { ...row, languages: row.languages ? (JSON.parse(row.languages) as string[]) : null };
+}
 
 export class RegistryStore {
   /** Per-group serialized-size estimates and `{ table, key }` target metadata,
@@ -178,7 +160,7 @@ export class RegistryStore {
   private readonly groupTargets = new WeakMap<SpannerMutationGroup, GroupTargetMeta[]>();
 
   private newGroup(build: (g: SpannerMutationGroup) => void): SpannerMutationGroup {
-    const g = new this.mod.MutationGroup();
+    const g = new SpannerMutationGroup();
     let bytes = 0;
     const targets: GroupTargetMeta[] = [];
     build(withByteMeter(g, (n) => { bytes += n; }, { onMutation: (m) => targets.push(m) }));
@@ -187,132 +169,78 @@ export class RegistryStore {
     return g;
   }
 
-  private constructor(
-    private readonly mod: SpannerModule,
-    private readonly client: SpannerClient,
-    private readonly db: SpannerDatabase,
-    private readonly profile: SpannerConnectionProfile
-  ) {}
+  private constructor(private readonly db: SpannerDatabase) {}
 
-  private async ensureReady(): Promise<void> {
-    await ensureProfileHealthy(this.profile);
-  }
-
-  private onRpcError(err: unknown): void {
-    recordProfileRpcError(this.profile, err);
-  }
-
-  async runTransaction<T>(fn: (txn: SpannerRwTransaction) => Promise<T>): Promise<T> {
-    await this.ensureReady();
-    try {
-      return await this.db.runTransactionAsync(fn);
-    } catch (err) {
-      this.onRpcError(err);
-      throw err;
-    }
+  runTransaction<T>(fn: (txn: SpannerRwTransaction) => Promise<T>): Promise<T> {
+    return this.db.runTransactionAsync(fn);
   }
 
   static open(cfg: RegistryConfig): RegistryStore {
-    const mod = loadSpannerModule();
-    const profile = toConnectionProfile(cfg);
-    const client = createSpannerClient(profile, { mod });
-    const db = client.instance(profile.instance).database(cfg.database ?? REGISTRY_DEFAULT_DATABASE);
-    return new RegistryStore(mod, client, db, profile);
+    return new RegistryStore(new SpannerDatabase(cfg, cfg.database ?? REGISTRY_DEFAULT_DATABASE));
   }
 
   /** Create the registry database (schema included) and open a store on it. */
   static async create(cfg: RegistryConfig): Promise<RegistryStore> {
-    const mod = loadSpannerModule();
-    const profile = toConnectionProfile(cfg);
-    const client = createSpannerClient(profile, { mod });
-    const db = client.instance(profile.instance).database(cfg.database ?? REGISTRY_DEFAULT_DATABASE);
-    await ensureProfileHealthy(profile);
-    try {
-      const [, operation] = await db.create({ schema: getRegistrySchemaDDL() });
-      await operation.promise();
-    } catch (err) {
-      recordProfileRpcError(profile, err);
-      throw err;
-    }
-    return new RegistryStore(mod, client, db, profile);
+    const store = RegistryStore.open(cfg);
+    await store.db.create(getRegistrySchemaDDL());
+    return store;
   }
 
-  /** Open, creating the database when it doesn't exist (NOT_FOUND probe —
-   *  same pattern as openOrCreateSpannerStore). */
+  /** Open, creating the database when it doesn't exist. */
   static async openOrCreate(cfg: RegistryConfig): Promise<RegistryStore> {
     const store = RegistryStore.open(cfg);
     try {
       await store.q('SELECT 1 AS one FROM repos LIMIT 1');
       return store;
     } catch (err) {
-      const code = (err as { code?: number }).code;
-      if (code !== 5) throw err;
-      await store.close().catch(() => undefined);
-      return RegistryStore.create(cfg);
+      if ((err as { code?: number }).code !== 5) throw err;
     }
+    try {
+      return await RegistryStore.create(cfg);
+    } catch (err) {
+      if ((err as { code?: number }).code === 6) return store; // another writer got there first
+      throw err;
+    }
+  }
+
+  /** Throws PERMISSION_DENIED when the token can only read. */
+  async assertWritable(): Promise<void> {
+    await this.db.commit([]);
   }
 
   async dropDatabase(): Promise<void> {
-    await this.ensureReady();
-    try {
-      await this.db.delete();
-    } catch (err) {
-      this.onRpcError(err);
-      throw err;
-    }
+    await this.db.delete();
   }
 
-  async close(): Promise<void> {
-    await this.db.close();
-    this.client.close();
-  }
+  /** Nothing is held open; kept so callers treat every store alike. */
+  async close(): Promise<void> {}
 
   private async q<T>(sql: string, params?: Record<string, unknown>): Promise<T[]> {
-    await this.ensureReady();
-    try {
-      const [rows] = await withOmniHealthWatch(this.profile, () =>
-        this.db.run({ sql, params, json: true, gaxOptions: { timeout: READ_TIMEOUT_MS } })
-      );
-      return rows as T[];
-    } catch (err) {
-      this.onRpcError(err);
-      throw err;
-    }
+    const [rows] = await this.db.run({ sql, params, timeoutMs: READ_TIMEOUT_MS });
+    return rows as T[];
   }
 
   /**
-   * Register a repo (idempotent; never clobbers coordination state). INSERT
-   * first; on ALREADY_EXISTS refresh only the benign directory fields —
-   * writer_epoch/active_job_id/head_sha belong to the phase-3 protocol.
+   * Register a repo (idempotent; never clobbers coordination state). An
+   * existing row only gets its benign directory fields refreshed —
+   * writer_epoch/active_job_id/head_sha belong to the job ledger.
    */
   async ensureRepo(repoId: string, info: { graphDatabase: string; gitRemote?: string; defaultBranch?: string }): Promise<void> {
-    await this.ensureReady();
-    try {
-      await this.db.table('repos').insert({
-        repo_id: repoId,
-        graph_database: info.graphDatabase,
-        git_remote: info.gitRemote ?? null,
-        default_branch: info.defaultBranch ?? null,
-        writer_epoch: 0,
-        updated_at: 'spanner.commit_timestamp()',
-      });
-    } catch (err) {
-      this.onRpcError(err);
-      if ((err as { code?: number }).code !== 6) throw err; // 6 = ALREADY_EXISTS
-      // update, not upsert: insertOrUpdate treats rows as potentially-new and
-      // demands every NOT NULL column — clobbering writer_epoch. The row
-      // provably exists here.
-      try {
-        await this.db.table('repos').update({
-          repo_id: repoId,
-          graph_database: info.graphDatabase,
-          updated_at: 'spanner.commit_timestamp()',
+    await this.runTransaction(async (txn) => {
+      const [rows] = await txn.run({ sql: 'SELECT 1 AS one FROM repos WHERE repo_id = @repo', params: { repo: repoId } });
+      const row = { repo_id: repoId, graph_database: info.graphDatabase, updated_at: COMMIT_TIMESTAMP };
+      if (rows.length > 0) {
+        txn.update('repos', row);
+      } else {
+        txn.insert('repos', {
+          ...row,
+          git_remote: info.gitRemote ?? null,
+          default_branch: info.defaultBranch ?? null,
+          writer_epoch: 0,
         });
-      } catch (updateErr) {
-        this.onRpcError(updateErr);
-        throw updateErr;
       }
-    }
+      await txn.commit();
+    });
   }
 
   /** head_sha as the registry records it (null when no job has completed). */
@@ -326,18 +254,14 @@ export class RegistryStore {
   // ── Portal / status read surface ──────────────────────────────────────────
   // The status portal (`spannercg status --html`) is the sole caller. These
   // are directory/history reads over the coordination tables; none touch the
-  // hot push path. Timestamps come back as ISO strings (Spanner JSON mode).
+  // hot push path.
 
   /** Every repo the instance knows, newest activity first — the portal's home
    *  directory. One row per repo; the graph_database points at where its
    *  metrics live. */
   async listRepos(): Promise<RegistryRepoRow[]> {
-    return this.q<RegistryRepoRow>(
-      `SELECT repo_id, git_remote, default_branch, graph_database, languages,
-              head_sha, extractor_version, artifact_policy, writer_epoch,
-              active_job_id, updated_at
-       FROM repos ORDER BY updated_at DESC`
-    );
+    const rows = await this.q<RawRepoRow>(`SELECT ${REPO_COLS} FROM repos ORDER BY updated_at DESC`);
+    return rows.map(toRepoRow);
   }
 
   /** Recent jobs for a repo, newest first — the pipeline history + the active
@@ -348,7 +272,7 @@ export class RegistryStore {
               artifact_uri, error_stage, error_message, worker,
               heartbeat_at, created_at, finished_at
        FROM index_jobs WHERE repo_id = @repo
-       ORDER BY created_at DESC LIMIT @lim`,
+       ORDER BY created_at DESC, epoch DESC LIMIT @lim`,
       { repo: repoId, lim: limit }
     );
   }
@@ -374,7 +298,7 @@ export class RegistryStore {
   }
 
   /** Existing symbol-row keys for a set of files — the pre-read that feeds
-   *  keyed deletes inside each file's mutation group. Interleave-local. */
+   *  keyed deletes inside each file's mutation group. */
   async getExistingSymbolKeys(repoId: string, paths: string[]): Promise<{
     defKeys: Map<string, Buffer[]>;
     refKeys: Map<string, Array<{ hash: Buffer; edgeKind: string }>>;
@@ -390,7 +314,7 @@ export class RegistryStore {
       for (const d of defs) {
         let list = defKeys.get(d.file_path);
         if (!list) defKeys.set(d.file_path, (list = []));
-        list.push(Buffer.from(d.symbol_hash, 'base64')); // JSON mode returns BYTES base64
+        list.push(Buffer.from(d.symbol_hash, 'base64')); // bytes arrive as base64
       }
       const refs = await this.q<{ file_path: string; symbol_hash: string; edge_kind: string }>(
         'SELECT file_path, symbol_hash, edge_kind FROM symbol_refs WHERE repo_id = @repo AND file_path IN UNNEST(@paths)',
@@ -408,8 +332,7 @@ export class RegistryStore {
   /**
    * Push file bundles: normally one atomic mutation group per file (stale
    * deletes → batched upserts → receipt). If a symbol-dense generated file's
-   * estimated mutation count exceeds `MAX_GROUP_MODS` (default 40,000 vs
-   * Spanner's 80,000 hard per-group limit), its key-disjoint stale deletes and
+   * estimated mutation count exceeds `MAX_GROUP_MODS` (default 40,000), its key-disjoint stale deletes and
    * symbol upserts are split into bounded data groups and flushed via a prior
    * `batchWrite` BEFORE its `registry_files` receipt is written (receipt-last).
    * `beforeRequest` runs before every BatchWrite attempt (including retries).
@@ -446,8 +369,6 @@ export class RegistryStore {
         (r) => !newRefKey.has(`${r.hash.toString('hex')}|${r.edgeKind}`)
       );
 
-      // Every row object in a batched table upsert MUST have identical keys
-      // (`@google-cloud/spanner` derives column names from `rows[0]`).
       const defRows = b.defs.map((d) => ({
         repo_id: repoId,
         file_path: b.path,
@@ -578,7 +499,7 @@ export class RegistryStore {
         const groups: SpannerMutationGroup[] = rows.map((r) =>
           this.newGroup((g) => g.deleteRows(table, [toKey(r)]))
         );
-        const streams = Math.max(1, Number(process.env.SPANNERCG_REGISTRY_CONCURRENCY ?? 6) || 6);
+        const streams = Math.max(1, Number(process.env.SPANNERCG_REGISTRY_CONCURRENCY ?? 4) || 4);
         await this.batchWrite(groups, undefined, {
           groupsPerRequest: Math.min(10_000, Math.max(1, Math.ceil(groups.length / streams))),
         });
@@ -608,18 +529,12 @@ export class RegistryStore {
 
   /** One repos row, or null. The drop planner's identity read. */
   async getRepo(repoId: string): Promise<RegistryRepoRow | null> {
-    const rows = await this.q<RegistryRepoRow>(
-      `SELECT repo_id, git_remote, default_branch, graph_database, languages,
-              head_sha, extractor_version, artifact_policy, writer_epoch,
-              active_job_id, updated_at
-       FROM repos WHERE repo_id = @repo`,
-      { repo: repoId }
-    );
-    return rows[0] ?? null;
+    const rows = await this.q<RawRepoRow>(`SELECT ${REPO_COLS} FROM repos WHERE repo_id = @repo`, { repo: repoId });
+    return rows[0] ? toRepoRow(rows[0]) : null;
   }
 
   /** Row counts across the repo's registry tables — the drop confirmation's
-   *  "what dies" numbers. Cheap aggregates over interleave-local rows. */
+   *  "what dies" numbers. Cheap aggregates over one repo's rows. */
   async countRepoData(repoId: string): Promise<{ files: number; defs: number; refs: number; jobs: number }> {
     const one = async (table: string): Promise<number> => {
       const r = await this.q<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE repo_id = @repo`, { repo: repoId });
@@ -636,12 +551,12 @@ export class RegistryStore {
   async lookupSymbol(symbolHash: Buffer): Promise<SymbolLookup> {
     const defs = await this.q<{ repo_id: string; file_path: string; symbol_norm: string; node_id: string; kind: string | null }>(
       `SELECT repo_id, file_path, symbol_norm, node_id, kind
-       FROM symbol_defs@{FORCE_INDEX=defs_by_symbol} WHERE symbol_hash = @h`,
+       FROM symbol_defs WHERE symbol_hash = @h`,
       { h: symbolHash }
     );
     const refs = await this.q<{ repo_id: string; file_path: string; symbol_norm: string; edge_kind: string; node_id: string; occ_count: number; first_line: number | null }>(
       `SELECT repo_id, file_path, symbol_norm, edge_kind, node_id, occ_count, first_line
-       FROM symbol_refs@{FORCE_INDEX=refs_by_symbol} WHERE symbol_hash = @h`,
+       FROM symbol_refs WHERE symbol_hash = @h`,
       { h: symbolHash }
     );
     return {
@@ -660,17 +575,15 @@ export class RegistryStore {
   ): Promise<void> {
     if (groups.length === 0) return;
     const PER_REQUEST = Math.max(1, opts?.groupsPerRequest ?? Number(process.env.SPANNERCG_REGISTRY_GROUPS ?? 500));
-    // Byte side of the request budget — same rationale (and env knob) as the
-    // graph store's batchWrite: Spanner rejects requests over 100MiB, and
-    // per-file groups can be fat. Sizes recorded at group construction.
+    // Byte side of the request budget, as in the graph store's batchWrite.
+    // Sizes recorded at group construction.
     const MAX_BYTES = resolveByteBudget();
     const sizeOf = (g: SpannerMutationGroup): number => this.groupBytes.get(g) ?? 1024;
     for (const g of groups) {
       const est = sizeOf(g);
       if (est > SPANNER_REQUEST_HARD_LIMIT * 0.95) {
         throw new Error(
-          `A single registry mutation group is ~${Math.round(est / 1024 / 1024)}MB — over Spanner's 100MiB ` +
-          `per-request limit and impossible to send. This indicates one file with an enormous symbol set; please report it.`
+          `The symbols of one file come to ~${Math.round(est / 1024 / 1024)}MB, too large for one request. Please report it.`
         );
       }
     }
@@ -684,7 +597,7 @@ export class RegistryStore {
     // the failure-injection seams keep deterministic request counts.
     const CONCURRENCY = failAfter !== null
       ? 1
-      : Math.max(1, Number(process.env.SPANNERCG_REGISTRY_CONCURRENCY ?? 6) || 6);
+      : Math.max(1, Number(process.env.SPANNERCG_REGISTRY_CONCURRENCY ?? 4) || 4);
     const chunks = chunkByBudget(groups, sizeOf, PER_REQUEST, MAX_BYTES);
     const counter = opts?.requestCounter ?? { sent: 0 };
     let next = 0;
@@ -703,12 +616,8 @@ export class RegistryStore {
           chunk: chunks[idx]!,
           maxAttempts: 4,
           backoffMs: (attempt) => jitteredBackoffMs(attempt),
-          beforeAttempt: async () => {
-            if (beforeRequest) await beforeRequest();
-            await this.ensureReady();
-          },
+          beforeAttempt: beforeRequest,
           openStream: (reqGroups) => this.db.batchWriteAtLeastOnce(reqGroups),
-          onRpcError: (err) => this.onRpcError(err),
           getGroupTargets: (g) => this.groupTargets.get(g),
         });
         counter.sent++;

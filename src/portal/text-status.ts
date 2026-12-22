@@ -17,7 +17,6 @@
  * portal collector's injectable fixtures.
  */
 
-import { formatSpannerBackendLabel, isOmniConfig } from '../db/connection-profile';
 import type { PortalData, RepoSummary } from './types';
 
 const fmt = (n: number | null | undefined): string =>
@@ -73,17 +72,11 @@ export function renderInstanceStatus(
   } = {}
 ): string {
   const { instance, repos } = data;
-  const isOmni = isOmniConfig(instance);
-  const instLabel = isOmni ? formatSpannerBackendLabel(instance) : instance.instance;
   const lines: string[] = [];
   lines.push('');
   lines.push('SpannerCG Status — shared instance');
   lines.push('');
-  lines.push(
-    isOmni
-      ? `Instance:  ${instLabel}`
-      : `Instance:  ${instance.instance}${instance.project && instance.project !== '—' ? `   (project ${instance.project})` : ''}`
-  );
+  lines.push(`Instance:  ${instance.label}`);
   // "Catalog" (not "registry"): the user-facing name for the shared database
   // that lists what's indexed — same word the CLI already uses ("Symbol
   // catalog: recorded N files…"). "Registry" is internal vocabulary.
@@ -175,16 +168,9 @@ export function renderRepoDetail(repo: RepoSummary, data: PortalData): string {
     lines.push(`Active job:        heartbeat ${freshness.activeHeartbeatAgeSec}s ago`);
   }
   lines.push('');
-  // Where this repo's knowledge physically lives — the full Spanner address
-  // (maintainer requirement: project + instance + database together, so the
-  // repo card is self-sufficient for gcloud/console lookups).
-  const isOmni = isOmniConfig(data.instance);
-  const instLabel = isOmni ? formatSpannerBackendLabel(data.instance) : data.instance.instance;
+  // Where this repo's knowledge physically lives.
   lines.push('Location:');
-  if (!isOmni && data.instance.project && data.instance.project !== '—') {
-    lines.push(`  GCP project:      ${data.instance.project}`);
-  }
-  lines.push(`  Spanner instance: ${instLabel}`);
+  lines.push(`  Instance:         ${data.instance.label}`);
   lines.push(`  Graph database:   ${identity.graphDatabase}`);
   lines.push('');
   lines.push('Scale:');
@@ -226,10 +212,7 @@ export function instanceStatusJson(data: PortalData, version: string): Record<st
     scope: 'instance',
     version,
     instance: {
-      backend: data.instance.backend,
-      ...(data.instance.endpoint ? { endpoint: data.instance.endpoint } : {}),
-      project: data.instance.project,
-      instance: data.instance.instance,
+      label: data.instance.label,
       registryDatabase: data.instance.registryDatabase,
       repoCount: data.instance.repoCount,
       totalNodes: data.instance.totalNodes,

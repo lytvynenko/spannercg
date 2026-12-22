@@ -23,6 +23,7 @@
 
 import type { GraphStats } from '../types';
 import {
+  REGISTRY_DEFAULT_DATABASE,
   RegistryStore,
   type RegistryConfig,
   type RegistryRepoRow,
@@ -30,13 +31,7 @@ import {
   type RegistryJobEventRow,
 } from '../registry/registry-store';
 import { SpannerStore } from '../db/spanner-store';
-import {
-  DEFAULT_OMNI_ENDPOINT,
-  fromConnectionProfile,
-  isOmniConfig,
-  toConnectionProfile,
-  type SpannerBackendKind,
-} from '../db/connection-profile';
+import { formatSpannerBackendLabel } from '../db/connection-profile';
 import {
   ageLabel,
   deriveStatus,
@@ -76,15 +71,7 @@ export interface GraphSample {
 
 /** Injected reads. The real adapter backs these with Spanner; tests fake them. */
 export interface PortalSources {
-  instance: {
-    backend?: SpannerBackendKind;
-    endpoint?: string | null;
-    project: string | null;
-    instance: string;
-    registryDatabase: string;
-    edition?: string | null;
-    processingUnits?: number | null;
-  };
+  instance: { label: string; registryDatabase: string };
   nowMs: number;
   listRepos(): Promise<RegistryRepoRow[]>;
   listRecentJobs(repoId: string): Promise<RegistryJobRow[]>;
@@ -279,15 +266,8 @@ export async function buildPortalData(src: PortalSources): Promise<PortalData> {
     totalBytes += repo.scale.indexedBytes;
   }
 
-  const isOmni = isOmniConfig(src.instance);
   const instance: InstanceSummary = {
-    backend: isOmni ? 'omni' : 'cloud',
-    ...(isOmni ? { endpoint: src.instance.endpoint ?? DEFAULT_OMNI_ENDPOINT } : {}),
-    project: isOmni ? null : (src.instance.project ?? '—'),
-    instance: src.instance.instance,
-    registryDatabase: src.instance.registryDatabase,
-    edition: src.instance.edition ?? (isOmni ? 'OMNI' : null),
-    processingUnits: isOmni ? null : (src.instance.processingUnits ?? null),
+    ...src.instance,
     repoCount: repos.length,
     totalNodes,
     totalEdges,
@@ -303,19 +283,13 @@ export async function buildPortalData(src: PortalSources): Promise<PortalData> {
  *  build the snapshot. `nowMs` is injected so the caller stamps a single clock
  *  across the whole snapshot. */
 export async function collectPortalData(
-  cfg: { registry: RegistryConfig; project: string | null; nowMs: number },
+  cfg: { registry: RegistryConfig; nowMs: number },
 ): Promise<PortalData> {
   const registry = RegistryStore.open(cfg.registry);
-  const isOmni = isOmniConfig(cfg.registry);
   const sources: PortalSources = {
     instance: {
-      backend: isOmni ? 'omni' : 'cloud',
-      endpoint: isOmni ? (cfg.registry.endpoint ?? DEFAULT_OMNI_ENDPOINT) : null,
-      project: isOmni ? null : cfg.project,
-      instance: cfg.registry.instance,
-      registryDatabase: cfg.registry.database ?? 'codegraph-registry',
-      edition: isOmni ? 'OMNI' : null,
-      processingUnits: null,
+      label: formatSpannerBackendLabel(cfg.registry),
+      registryDatabase: cfg.registry.database ?? REGISTRY_DEFAULT_DATABASE,
     },
     nowMs: cfg.nowMs,
     listRepos: () => registry.listRepos(),
@@ -339,10 +313,7 @@ async function sampleGraphDb(
 ): Promise<GraphSample | null> {
   let store: SpannerStore | null = null;
   try {
-    store = SpannerStore.open({
-      ...fromConnectionProfile(toConnectionProfile(reg)),
-      database: repo.graph_database,
-    });
+    store = SpannerStore.open({ ...reg, database: repo.graph_database });
     const [stats, unresolvedRefs, unresolvedDistinct, topUnresolvedRefs, prov, dominant, indexedAtMs, schemaRaw] = await Promise.all([
       store.getStats(),
       store.getUnresolvedReferencesCount().catch(() => null),

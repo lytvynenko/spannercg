@@ -1,12 +1,12 @@
 {
-  "name": "@google-cloud/spannercg",
+  "name": "spannercg-cloudflare",
   "version": "0.1.19",
-  "description": "Code intelligence and knowledge graph for any codebase, served from Google Cloud Spanner or local Spanner Omni — shared, compiler-accurate code context for AI agents over MCP.",
+  "description": "Code intelligence and knowledge graph for any codebase, served from Cloudflare Workers and Durable Objects \u2014 shared, compiler-accurate code context for AI agents over MCP.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cloudspannerecosystem/spannercg.git"
+    "url": "git+https://github.com/lytvynenko/spannercg.git"
   },
-  "homepage": "https://github.com/cloudspannerecosystem/spannercg#readme",
+  "homepage": "https://github.com/lytvynenko/spannercg#readme",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
@@ -16,19 +16,13 @@
     "dist",
     "assets/*.png",
     "repo-management.md",
-    "using-spannercg.md",
-    "terraform/*.tf",
-    "terraform/*.md",
-    "terraform/*.example",
-    "terraform/.gitignore",
-    "terraform/modules/*/*.tf",
-    "terraform/modules/*/schemas/*.sql"
+    "using-spannercg.md"
   ],
   "scripts": {
-    "prepublishOnly": "npm run build",
+    "prepare": "npm run build",
     "build": "tsc && npm run copy-assets && node -e \"require('fs').chmodSync('dist/bin/codegraph.js', 0o755)\"",
     "preuninstall": "node dist/bin/uninstall.js",
-    "copy-assets": "node -e \"const fs=require('fs');fs.mkdirSync('dist/db',{recursive:true});fs.copyFileSync('src/db/schema.sql','dist/db/schema.sql');fs.copyFileSync('src/db/schema.spanner.sql','dist/db/schema.spanner.sql');fs.mkdirSync('dist/registry',{recursive:true});fs.copyFileSync('src/registry/schema.registry.sql','dist/registry/schema.registry.sql');fs.mkdirSync('terraform/modules/spannercg/schemas',{recursive:true});fs.copyFileSync('src/db/schema.spanner.sql','terraform/modules/spannercg/schemas/schema.spanner.sql');fs.copyFileSync('src/registry/schema.registry.sql','terraform/modules/spannercg/schemas/schema.registry.sql');fs.mkdirSync('dist/extraction/wasm',{recursive:true});fs.readdirSync('src/extraction/wasm').filter(f=>f.endsWith('.wasm')).forEach(f=>fs.copyFileSync('src/extraction/wasm/'+f,'dist/extraction/wasm/'+f))\"",
+    "copy-assets": "node -e \"const fs=require('fs');fs.mkdirSync('dist/db',{recursive:true});fs.copyFileSync('src/db/schema.sql','dist/db/schema.sql');fs.copyFileSync('src/db/schema.spanner.sql','dist/db/schema.spanner.sql');fs.mkdirSync('dist/registry',{recursive:true});fs.copyFileSync('src/registry/schema.registry.sql','dist/registry/schema.registry.sql');fs.mkdirSync('dist/extraction/wasm',{recursive:true});fs.readdirSync('src/extraction/wasm').filter(f=>f.endsWith('.wasm')).forEach(f=>fs.copyFileSync('src/extraction/wasm/'+f,'dist/extraction/wasm/'+f))\"",
     "dev": "tsc --watch",
     "build:kernel": "bash scripts/build-kernel.sh",
     "cli": "npm run build && node dist/bin/codegraph.js",
@@ -46,7 +40,7 @@
     "mcp",
     "ai-agents",
     "code-context",
-    "cloud-spanner",
+    "cloudflare-workers",
     "tree-sitter",
     "scip"
   ],
@@ -54,7 +48,6 @@
   "license": "MIT",
   "dependencies": {
     "@clack/prompts": "^1.3.0",
-    "@google-cloud/spanner": "^8.10.0",
     "commander": "^14.0.2",
     "fast-string-width": "^3.0.2",
     "fast-wrap-ansi": "^0.2.0",

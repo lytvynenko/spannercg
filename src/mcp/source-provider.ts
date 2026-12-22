@@ -35,7 +35,6 @@
 import { existsSync, readFileSync, statSync } from 'fs';
 import { createHash } from 'crypto';
 import { validatePathWithinRoot } from '../utils';
-import { SpannerBackendError } from '../errors';
 import type { FileRecord } from '../types';
 
 export type Freshness = 'fresh' | 'drifted' | 'as-built';
@@ -103,13 +102,7 @@ class HybridSource implements SourceProvider {
     try {
       const got = await this.deps.getStoredContents([relPath]);
       return got.get(relPath) ?? null;
-    } catch (err) {
-      if (
-        err instanceof SpannerBackendError &&
-        Boolean((err as { omniHealthCode?: unknown }).omniHealthCode)
-      ) {
-        throw err;
-      }
+    } catch {
       return null;
     }
   }

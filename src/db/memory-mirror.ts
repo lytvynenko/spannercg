@@ -10,7 +10,7 @@
  * In-memory graph mirror for ATTACH-mode serving
  * (docs/design/spanner-backend.md §7).
  *
- * Why this exists (measured, express/147 files, real Spanner instance):
+ * Why this exists (measured, express/147 files, real Spanner instance, before the Cloudflare port):
  * per-tool round trips are fine for the simple tools (search 89ms, callers
  * 121ms) but `spannercg_explore`'s internals — flow BFS, blast-radius and
  * test-coverage notes, caller-count ranking — make HUNDREDS of sequential

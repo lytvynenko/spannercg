@@ -10,17 +10,17 @@
  * Attach-by-name resolution (engineer-attach journey / CUJ J3) — and the
  * writer-side twin.
  *
- * A repo commits NOTHING that identifies a cloud resource: only its own
+ * A repo commits NOTHING that identifies a shared resource: only its own
  * identity (a top-level `repoId` in spannercg.json, or its git origin) plus
- * corpus settings. Spanner coordinates live OFF-repo — env vars or the
+ * corpus settings. The Worker's URL and token live OFF-repo — env vars or the
  * per-machine config written by `spannercg setup` / `spannercg connect`. The
  * repo's name is looked up in the shared registry (the "phone book") to find
  * its graph database.
  *
  * Resolution precedence for the backend (first hit wins):
- *   1. env pin (`SPANNERCG_SPANNER_*` + `SPANNERCG_SPANNER_DATABASE` — an explicit
+ *   1. env pin (`SPANNERCG_URL` + `SPANNERCG_TOKEN` + `SPANNERCG_SPANNER_DATABASE` — an explicit
  *      single-database target for CI/tests, no lookup)
- *   2. repo identity + machine coordinates (env `SPANNERCG_SPANNER_*`, else
+ *   2. repo identity + machine coordinates (env, else
  *      the machine config) → registry lookup → `graph_database`
  *
  * Split sync/async on purpose: `hasAttachIdentity` is pure file reads (safe in
@@ -32,12 +32,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import {
-  formatSpannerBackendLabel,
-  fromConnectionProfile,
-  resolveConnectionProfile,
-  toConnectionProfile,
-} from './connection-profile';
+import { formatSpannerBackendLabel, resolveConnectionProfile } from './connection-profile';
 import { envSpannerBackendConfig, envRegistryBackendConfig, defaultSpannerDatabaseId, type SpannerBackendConfig, type RegistryBackendConfig } from './spanner-config';
 import type { RegistryConfig, RegistryRepoRow } from '../registry/registry-store';
 
@@ -136,10 +131,10 @@ let coordsCache: { at: number; env: NodeJS.ProcessEnv; coords: RegistryConfig | 
 const COORDS_CACHE_TTL_MS = 1_000;
 
 /**
- * Where the phone book lives, from OFF-repo sources only: `SPANNERCG_SPANNER_*`
- * env first (Layer 1 All-from-Env), then the machine config (`spannercg setup`,
- * Layer 1 All-from-File), with `SPANNERCG_REGISTRY_DATABASE` as the Layer 2
- * catalog selector. Null when neither names an instance — attach-by-name is
+ * Where the phone book lives, from OFF-repo sources only: `SPANNERCG_URL` +
+ * `SPANNERCG_TOKEN` first, then the machine config (`spannercg setup`), with
+ * `SPANNERCG_REGISTRY_DATABASE` selecting the registry. Null when neither
+ * names a Worker — attach-by-name is
  * then simply not configured on this machine, which is the fail-closed default.
  */
 export function resolveRegistryCoords(env: NodeJS.ProcessEnv = process.env): RegistryConfig | null {
@@ -148,7 +143,7 @@ export function resolveRegistryCoords(env: NodeJS.ProcessEnv = process.env): Reg
   }
   const resolved = resolveConnectionProfile(env);
   const coords: RegistryConfig | null = !resolved ? null : {
-    ...fromConnectionProfile(resolved.profile),
+    ...resolved.profile,
     ...(resolved.registryDatabase ? { database: resolved.registryDatabase } : {}),
   };
   coordsCache = { at: Date.now(), env, coords };
@@ -208,7 +203,7 @@ export class AttachResolutionError extends Error {
   }
 }
 
-/** Injectable registry read so the resolver is testable without Spanner. */
+/** Injectable registry read so the resolver is testable without a Worker. */
 export type RegistryLister = (coords: RegistryConfig) => Promise<RegistryRepoRow[]>;
 
 async function defaultListRepos(coords: RegistryConfig): Promise<RegistryRepoRow[]> {
@@ -242,7 +237,7 @@ const RESOLUTION_OK_TTL_MS = 5 * 60_000;
 
 /**
  * Resolve the backend a repo should attach to. An env pin
- * (`SPANNERCG_SPANNER_INSTANCE` + `_DATABASE`) short-circuits — the explicit
+ * (`SPANNERCG_SPANNER_DATABASE`) short-circuits — the explicit
  * CI/test target. Otherwise: identity + coords → registry → the repo's
  * `graph_database`.
  *
@@ -280,7 +275,7 @@ export async function resolveAttachBackend(
   if (!coords) {
     return remember({
       ok: false, reason: 'no-coords',
-      detail: 'No shared-instance coordinates on this machine — run `spannercg setup` (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).',
+      detail: 'No shared instance is configured on this machine — run `spannercg connect` (or set SPANNERCG_URL and SPANNERCG_TOKEN).',
     });
   }
 
@@ -309,7 +304,8 @@ export async function resolveAttachBackend(
   return remember({
     ok: true, source: 'registry', repoId: hit.repo_id,
     cfg: {
-      ...fromConnectionProfile(toConnectionProfile(coords)),
+      url: coords.url,
+    token: coords.token,
       database: hit.graph_database,
     },
   });
@@ -343,7 +339,8 @@ export function resolveWriterTargetSync(projectRoot: string, env: NodeJS.Process
   if (!coords || !repoId) return null;
   return {
     cfg: {
-      ...fromConnectionProfile(toConnectionProfile(coords)),
+      url: coords.url,
+    token: coords.token,
       database: defaultSpannerDatabaseId(repoId),
     },
     repoId,
@@ -378,7 +375,7 @@ export async function resolveWriterTarget(
 
 /**
  * The registry target for the write path's claim/ledger stage: env pin
- * (`SPANNERCG_SPANNER_*` + `SPANNERCG_REGISTRY_REPO_ID`), else machine
+ * (`SPANNERCG_REGISTRY_REPO_ID`), else machine
  * coordinates + the repo identity. Null when either half is missing — the push
  * then runs its plain single-database branch with no registry stage.
  */
@@ -389,7 +386,8 @@ export function resolveRegistryTarget(projectRoot: string, env: NodeJS.ProcessEn
   const repoId = env.SPANNERCG_REGISTRY_REPO_ID ?? readCommittedRepoId(projectRoot);
   if (!coords || !repoId) return null;
   return {
-    ...fromConnectionProfile(toConnectionProfile(coords)),
+    url: coords.url,
+    token: coords.token,
     ...(coords.database ? { database: coords.database } : {}),
     repoId,
   };

@@ -467,7 +467,7 @@ export class ContextBuilder {
     // traversal steps fetch closed subgraphs once and REPLAY the original
     // algorithms locally (StaticSubgraphStore) — exact semantics, minimal
     // round trips. SQLite/mirror paths take none of these branches.
-    const gqlOps = (this.queries as unknown as { gqlNeighborhoodIds?: unknown }).gqlNeighborhoodIds
+    const gqlOps = (this.queries as unknown as { gqlNeighborhoodIdsMulti?: unknown }).gqlNeighborhoodIdsMulti
       ? (this.queries as unknown as SpannerStore)
       : null;
 
@@ -1156,8 +1156,7 @@ export class ContextBuilder {
     // fetch across the union, then REPLAY the original traverseBFS — its
     // node budget, kind-priority ordering, and edge recording — locally.
     // Remote serving: fetch each entry's mixed-direction ≤2-hop neighbourhood
-    // (six direction-sequence legs — parity-verified EXACT against the
-    // client's `both` BFS reachability) plus one edge fetch, then REPLAY the
+    // (exactly the client's `both` BFS reachability) plus one edge fetch, then REPLAY the
     // original traverseBFS locally. Same algorithm, same budgets, same
     // kind-priority ordering — just against warm data.
     let entryTraverser: GraphTraverser | null = null;

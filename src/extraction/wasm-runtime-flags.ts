@@ -68,13 +68,8 @@ export function nodeRuntimeFlagsFor(nodeVersion: string): readonly string[] {
   // messaging instead of a cryptic spawn failure.
   const [major = 0, minor = 0] = nodeVersion.split('.').map(Number);
   const supported = major > 21 || (major === 21 && minor >= 3) || (major === 20 && minor >= 11);
-  // MetadataLookupWarning: gcp-metadata's off-GCP probe of the GCE metadata
-  // server fails by design on laptops and warns loudly on stderr (and into
-  // agents' MCP logs). Node's native per-name suppression mutes exactly it;
-  // the probe itself still runs, so on-GCE credential detection is untouched.
   return supported
-    ? ['--disable-warning=ExperimentalWarning', '--disable-warning=MetadataLookupWarning']
-    : [];
+    ? ['--disable-warning=ExperimentalWarning'] : [];
 }
 
 export const NODE_RUNTIME_FLAGS: readonly string[] = nodeRuntimeFlagsFor(process.versions.node);

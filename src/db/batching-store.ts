@@ -382,32 +382,11 @@ export class BatchingStore implements GraphStore {
     }
     return fn.apply(this.inner, args);
   }
-  gqlNeighborhoodIds(id: string): Promise<string[]> {
-    return this.gqlCall<string[]>('gqlNeighborhoodIds', id);
-  }
   gqlNeighborhoodIdsMulti(ids: string[]): Promise<string[]> {
     return this.gqlCall<string[]>('gqlNeighborhoodIdsMulti', ids);
   }
-  gqlFlowWitnesses(seedId: string, sinkIds: string[]): Promise<unknown> {
-    return this.gqlCall<unknown>('gqlFlowWitnesses', seedId, sinkIds);
-  }
-  gqlFlowWitnessesMulti(seedIds: string[], sinkIds: string[]): Promise<unknown> {
-    return this.gqlCall<unknown>('gqlFlowWitnessesMulti', seedIds, sinkIds);
-  }
-  gqlDirectedClosureIds(id: string, dir: string, kinds: EdgeKind[], depth: number): Promise<string[]> {
-    return this.gqlCall<string[]>('gqlDirectedClosureIds', id, dir, kinds, depth);
-  }
-  gqlHeuristicTouchIds(ids: string[]): Promise<Set<string>> {
-    return this.gqlCall<Set<string>>('gqlHeuristicTouchIds', ids);
-  }
-  gqlSupertypeImplCounts(ids: string[]): Promise<unknown> {
-    return this.gqlCall<unknown>('gqlSupertypeImplCounts', ids);
-  }
   gqlImplementerCounts(ids: string[]): Promise<Map<string, number>> {
     return this.gqlCall<Map<string, number>>('gqlImplementerCounts', ids);
-  }
-  gqlSynthEdges(ids: string[], limit?: number): Promise<unknown> {
-    return this.gqlCall<unknown>('gqlSynthEdges', ids, limit);
   }
   /**
    * A frontier's adjacency AND its neighbour node records in one round trip

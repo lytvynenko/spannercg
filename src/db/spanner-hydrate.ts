@@ -433,7 +433,7 @@ export async function hydrateScratchFromRemote(opts: {
 
 
 /**
- * Stateless pre-push completion (the level-2 Omni oracle's partial-bundle
+ * Stateless pre-push completion (the level-2 oracle's partial-bundle
  * finding): sync's re-binding marks UNCHANGED files dirty, and the push
  * replaces a dirty file's remote rows with its local bundle — but a hydrated
  * scratch only holds the subset of that file's rows the sync needed, so the

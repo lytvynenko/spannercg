@@ -4,204 +4,115 @@
 -- license that can be found in the LICENSE file or at
 -- https://opensource.org/licenses/MIT.
 
--- SpannerCG Cloud Spanner Schema (GoogleSQL dialect)
--- Version 1
---
--- Mirrors src/db/schema.sql (SQLite) with the Spanner mapping decisions from
--- docs/design/spanner-backend.md:
---   * database-per-project: no tenant key; project identity/freshness lives
---     in project_metadata
---   * edges are INTERLEAVED children of their source node (`id` column = the
---     source node id); ON DELETE CASCADE replaces the SQLite FK cascade for
---     outgoing edges. Incoming cross-file edges are cleaned up explicitly at
---     delete-by-file time via idx_edges_target_kind.
---   * the edge identity key (source, target, kind, line_key, col_key) IS the
---     primary key — replaces AUTOINCREMENT id + idx_edges_identity; line_key/
---     col_key are the client-written COALESCE(line,-1)/COALESCE(col,-1).
---   * FTS5 + triggers are replaced by TOKENLIST generated columns + a search
---     index that maintains itself.
---   * expression/partial indexes become stored generated columns
---     (name_lower, failed_tail) + a NULL_FILTERED index.
---   * rowid ordering is replaced by explicit columns: nodes.file_seq
---     (per-file extraction order) and unresolved_refs.seq (insertion order)
---     with ref_id UUIDs replacing AUTOINCREMENT ids.
+-- SpannerCG shared graph schema: one SQLite database (Durable Object) per
+-- repository. Mirrors src/db/schema.sql, with these differences:
+--   * edges are keyed by (id, target, kind, line_key, col_key), where `id` is
+--     the source node; line_key/col_key are COALESCE(line,-1)/COALESCE(col,-1),
+--     written by the client. Deleting a node deletes its outgoing edges.
+--     Incoming cross-file edges are cleaned up at delete-by-file time, so
+--     `target` has no foreign key and may dangle for the length of a push.
+--   * name_lower is written by the client: SQLite's LOWER() is ASCII-only.
+--   * local rowid order is kept in nodes.file_seq (extraction order within a
+--     file) and unresolved_refs.seq (insertion order).
 
 CREATE TABLE schema_versions (
-  version INT64 NOT NULL,
-  applied_at INT64 NOT NULL,
-  description STRING(MAX),
-) PRIMARY KEY (version);
+  version     INTEGER NOT NULL PRIMARY KEY,
+  applied_at  INTEGER NOT NULL,
+  description TEXT
+);
 
 CREATE TABLE files (
-  path STRING(MAX) NOT NULL,
-  content_hash STRING(64) NOT NULL,
-  scip_doc_hash STRING(64),
-  extractor_version STRING(32),
-  language STRING(64) NOT NULL,
-  size INT64 NOT NULL,
-  modified_at INT64 NOT NULL,
-  indexed_at INT64 NOT NULL,
-  node_count INT64,
-  errors STRING(MAX),
-) PRIMARY KEY (path);
+  path              TEXT NOT NULL PRIMARY KEY,
+  content_hash      TEXT NOT NULL,
+  scip_doc_hash     TEXT,
+  extractor_version TEXT,
+  language          TEXT NOT NULL,
+  size              INTEGER NOT NULL,
+  modified_at       INTEGER NOT NULL,
+  indexed_at        INTEGER NOT NULL,
+  node_count        INTEGER,
+  errors            TEXT
+) WITHOUT ROWID;
 
 CREATE TABLE file_contents (
-  path STRING(MAX) NOT NULL,
-  content STRING(MAX),
-  content_hash STRING(64) NOT NULL,
-) PRIMARY KEY (path),
-  INTERLEAVE IN PARENT files ON DELETE CASCADE;
+  path         TEXT NOT NULL PRIMARY KEY REFERENCES files(path) ON DELETE CASCADE,
+  content      TEXT,
+  content_hash TEXT NOT NULL
+);
 
 CREATE TABLE nodes (
-  id STRING(MAX) NOT NULL,
-  kind STRING(32) NOT NULL,
-  name STRING(MAX) NOT NULL,
-  name_lower STRING(MAX) AS (LOWER(name)) STORED,
-  qualified_name STRING(MAX) NOT NULL,
-  file_path STRING(MAX) NOT NULL,
-  language STRING(64) NOT NULL,
-  start_line INT64 NOT NULL,
-  end_line INT64 NOT NULL,
-  start_column INT64 NOT NULL,
-  end_column INT64 NOT NULL,
-  docstring STRING(MAX),
-  signature STRING(MAX),
-  visibility STRING(32),
-  is_exported BOOL,
-  is_async BOOL,
-  is_static BOOL,
-  is_abstract BOOL,
-  decorators STRING(MAX),
-  type_parameters STRING(MAX),
-  return_type STRING(MAX),
-  file_seq INT64 NOT NULL,
-  updated_at INT64 NOT NULL,
-  name_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(name)) HIDDEN,
-  qname_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(qualified_name)) HIDDEN,
-  doc_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(docstring)) HIDDEN,
-  sig_tokens TOKENLIST AS (TOKENIZE_FULLTEXT(signature)) HIDDEN,
-  name_prefix_tokens TOKENLIST AS (TOKENIZE_SUBSTRING(name, ngram_size_min=>2, ngram_size_max=>3)) HIDDEN,
-) PRIMARY KEY (id);
-
-CREATE TABLE edges (
-  id STRING(MAX) NOT NULL,
-  target STRING(MAX) NOT NULL,
-  kind STRING(32) NOT NULL,
-  line_key INT64 NOT NULL,
-  col_key INT64 NOT NULL,
-  line INT64,
-  col INT64,
-  provenance STRING(32),
-  metadata STRING(MAX),
-  -- Denormalized source-side file path. Definitionally consistent: the edge
-  -- is interleaved IN its source node, dies with it (cascade), and is only
-  -- ever written alongside it — so this can never drift from the parent's
-  -- file_path. (The TARGET side is deliberately NOT denormalized: targets
-  -- are re-bound after the edge exists, and a stale target path would break
-  -- delete-cleanup.) Lets edge-only scans and the serving read path answer
-  -- "which file does this edge come from" without a backjoin to nodes.
-  source_file_path STRING(MAX) NOT NULL,
-  -- Informational FK (NOT ENFORCED): edges.target always references a node.
-  -- The source side is guaranteed by interleaving; declaring the target side
-  -- lets the optimizer ELIMINATE redundant edge->node existence scans in
-  -- graph traversals and joins (maintainer-supplied tuning, 2026-08-04).
-  -- NOT ENFORCED = zero write-time cost and no backfill validation; the push
-  -- pipeline's delete/rewire logic remains the actual integrity mechanism.
-  CONSTRAINT FK_NODES FOREIGN KEY (target) REFERENCES nodes (id) NOT ENFORCED,
-) PRIMARY KEY (id, target, kind, line_key, col_key),
-  INTERLEAVE IN PARENT nodes ON DELETE CASCADE;
-
-CREATE TABLE unresolved_refs (
-  ref_id STRING(36) NOT NULL,
-  seq INT64 NOT NULL,
-  from_node_id STRING(MAX) NOT NULL,
-  reference_name STRING(MAX) NOT NULL,
-  reference_kind STRING(64) NOT NULL,
-  line INT64 NOT NULL,
-  col INT64 NOT NULL,
-  candidates STRING(MAX),
-  file_path STRING(MAX) NOT NULL,
-  language STRING(64) NOT NULL,
-  status STRING(16) NOT NULL,
-  name_tail STRING(MAX) NOT NULL,
-  failed_tail STRING(MAX) AS (IF(status = 'failed', name_tail, NULL)) STORED,
-) PRIMARY KEY (ref_id);
-
-CREATE TABLE name_segment_vocab (
-  segment STRING(MAX) NOT NULL,
-  name STRING(MAX) NOT NULL,
-) PRIMARY KEY (segment, name);
-
-CREATE TABLE project_metadata (
-  key STRING(MAX) NOT NULL,
-  value STRING(MAX) NOT NULL,
-  updated_at INT64 NOT NULL,
-) PRIMARY KEY (key);
-
--- Secondary indexes: the REDUCED set (maintainer decision 2026-08-14).
--- Only the spannercg_explore key path is indexed — two rounds of query
--- profiling showed nothing else in the hot path, and every extra index is
--- pure write amplification during bulk load (the full 19-index set cost
--- ~13 writes per node row). Reduced-schema read parity was validated E2E
--- on vscode (agent A/B: identical explore counts and wall time vs local
--- SQLite; exact-count push verification).
+  id              TEXT NOT NULL PRIMARY KEY,
+  kind            TEXT NOT NULL,
+  name            TEXT NOT NULL,
+  name_lower      TEXT NOT NULL,
+  qualified_name  TEXT NOT NULL,
+  file_path       TEXT NOT NULL,
+  language        TEXT NOT NULL,
+  start_line      INTEGER NOT NULL,
+  end_line        INTEGER NOT NULL,
+  start_column    INTEGER NOT NULL,
+  end_column      INTEGER NOT NULL,
+  docstring       TEXT,
+  signature       TEXT,
+  visibility      TEXT,
+  is_exported     INTEGER,
+  is_async        INTEGER,
+  is_static       INTEGER,
+  is_abstract     INTEGER,
+  decorators      TEXT,
+  type_parameters TEXT,
+  return_type     TEXT,
+  file_seq        INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
 
 CREATE INDEX idx_nodes_name ON nodes(name);
-
+CREATE INDEX idx_nodes_lower_name ON nodes(name_lower);
 CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
-
 CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
 
-CREATE INDEX idx_nodes_lower_name ON nodes(name_lower);
+CREATE TABLE edges (
+  id               TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  target           TEXT NOT NULL,
+  kind             TEXT NOT NULL,
+  line_key         INTEGER NOT NULL,
+  col_key          INTEGER NOT NULL,
+  line             INTEGER,
+  col              INTEGER,
+  provenance       TEXT,
+  metadata         TEXT,
+  source_file_path TEXT NOT NULL,
+  PRIMARY KEY (id, target, kind, line_key, col_key)
+) WITHOUT ROWID;
 
 CREATE INDEX idx_edges_target_kind ON edges(target, kind);
 
--- Serves per-chunk `deleteFiles` cleanup and stateless-sync hydration
--- (`WHERE file_path IN UNNEST(@paths)`) without scanning all `unresolved_refs`
--- rows or filtering on the client (`refToRow` clamps `file_path` to 2,000 bytes).
+CREATE TABLE unresolved_refs (
+  ref_id         TEXT NOT NULL PRIMARY KEY,
+  seq            INTEGER NOT NULL,
+  from_node_id   TEXT NOT NULL,
+  reference_name TEXT NOT NULL,
+  reference_kind TEXT NOT NULL,
+  line           INTEGER NOT NULL,
+  col            INTEGER NOT NULL,
+  candidates     TEXT,
+  file_path      TEXT NOT NULL,
+  language       TEXT NOT NULL,
+  status         TEXT NOT NULL,
+  name_tail      TEXT NOT NULL
+);
+
 CREATE INDEX idx_unresolved_file_path ON unresolved_refs(file_path);
+CREATE INDEX idx_unresolved_failed_tail ON unresolved_refs(name_tail) WHERE status = 'failed';
 
--- TABLED indexes (task #34) — dropped from the default schema; re-add per
--- workload if a profiled query justifies one. Known caveats of dropping:
---   * idx_unresolved_failed_tail had a latent bug anyway: the retry query
---     filters name_tail, which this NULL_FILTERED index cannot serve.
---   * idx_nodes_file_path is redundant — idx_nodes_file_line serves it by
---     prefix.
--- CREATE INDEX idx_nodes_kind ON nodes(kind);
--- CREATE INDEX idx_nodes_file_path ON nodes(file_path);
--- CREATE INDEX idx_nodes_language ON nodes(language);
--- CREATE INDEX idx_edges_kind ON edges(kind);
--- CREATE INDEX idx_edges_provenance ON edges(provenance);
--- CREATE INDEX idx_files_language ON files(language);
--- CREATE INDEX idx_files_modified_at ON files(modified_at);
--- CREATE INDEX idx_unresolved_from_node ON unresolved_refs(from_node_id);
--- CREATE INDEX idx_unresolved_name ON unresolved_refs(reference_name);
--- CREATE INDEX idx_unresolved_from_name ON unresolved_refs(from_node_id, reference_name);
--- CREATE INDEX idx_unresolved_status ON unresolved_refs(status, seq);
--- CREATE NULL_FILTERED INDEX idx_unresolved_failed_tail ON unresolved_refs(failed_tail);
+CREATE TABLE name_segment_vocab (
+  segment TEXT NOT NULL,
+  name    TEXT NOT NULL,
+  PRIMARY KEY (segment, name)
+) WITHOUT ROWID;
 
--- KEPT deliberately (maintainer, 2026-08-14): full-text search must work on
--- every backend surface, so SEARCH()/SCORE() queries always have their
--- index. This is the single largest write-amplification item in the schema
--- (~10 min of tokenization at 2.3M-node scale) — an accepted cost.
-CREATE SEARCH INDEX nodes_search
-  ON nodes(name_tokens, qname_tokens, doc_tokens, sig_tokens, name_prefix_tokens);
-
--- Property graph over nodes/edges for server-side traversal (GQL). Costs
--- nothing at rest; used by the over-budget fallback path where the memory
--- mirror is disabled. QUERY RULE (measured 2026-08: 6.9s -> 62ms on a dense
--- hub): always anchor MATCH on the LOW-CARDINALITY side first — start from
--- the id-bound root and traverse outward, e.g.
---   MATCH ANY (root:Symbol WHERE root.id = @id)<-[e:Ref]-{1,3}(dep:Symbol)
--- never the unanchored mirror image.
-CREATE PROPERTY GRAPH cg_graph
-  NODE TABLES (
-    nodes KEY (id) LABEL Symbol
-      PROPERTIES (id, kind, name, qualified_name, file_path, start_line)
-  )
-  EDGE TABLES (
-    edges KEY (id, target, kind, line_key, col_key)
-      SOURCE KEY (id) REFERENCES nodes (id)
-      DESTINATION KEY (target) REFERENCES nodes (id)
-      LABEL Ref PROPERTIES (kind, line, provenance)
-  );
+CREATE TABLE project_metadata (
+  key        TEXT NOT NULL PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);

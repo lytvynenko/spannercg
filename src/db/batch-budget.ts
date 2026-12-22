@@ -8,28 +8,19 @@
 
 /**
  * Byte-budgeted request chunking, idempotency enforcement, and subset-retry
- * execution for Spanner BatchWrite.
+ * execution for batch writes.
  *
- * Spanner rejects any single gRPC request larger than 100MiB
- * (RESOURCE_EXHAUSTED "Received message larger than max ... vs. 104857600") —
- * a fixed limit of the managed service. Requests are budgeted by BOTH group
- * count and UTF-8 byte estimate (`withByteMeter` + `chunkByBudget`).
- *
- * In addition, Spanner `BatchWrite` has NO replay protection: a mutation group
- * may be applied more than once by the service (e.g. across tablet splits) or
- * retried by the client after a stream interruption. Therefore:
- *  - `withByteMeter` forbids non-idempotent `.insert()` calls at runtime on
- *    every BatchWrite `MutationGroup` (both graph and registry stores), and
- *    records `{ table, key }` target metadata for actionable error reporting.
- *  - `runBatchWriteChunkWithRetry` classifies transient errors by numeric gRPC
- *    status code (`4, 8, 10, 13, 14`, excluding message-size `8`), tracks
- *    acknowledged group `indexes` per attempt, retries ONLY uncommitted /
- *    unacknowledged groups, and surfaces `{ table, key }` diagnostics on any
- *    permanent group failure.
+ * A batch applies each group on its own and has NO replay protection: a client
+ * that lost the answer sends the groups again. Therefore:
+ *  - `withByteMeter` forbids `.insert()` on every batch group and records
+ *    `{ table, key }` for actionable error reporting.
+ *  - `runBatchWriteChunkWithRetry` retries ONLY the groups the Worker did not
+ *    acknowledge, and names `{ table, key }` when a group fails for good.
  */
 
-/** Spanner's per-request receive cap (bytes). Fixed server-side. */
-export const SPANNER_REQUEST_HARD_LIMIT = 100 * 1024 * 1024;
+/** Largest single group (bytes). The Durable Object has 128 MB for everything,
+ *  the request body and its parsed form included. */
+export const SPANNER_REQUEST_HARD_LIMIT = 16 * 1024 * 1024;
 
 export interface GroupTargetMeta {
   table: string;
@@ -45,16 +36,15 @@ export interface BatchWriteResponseLike {
 }
 
 /** Resolve the per-request byte budget from the environment, clamped to
- *  [4KiB, 95MiB]. The low floor is a test hook (a tiny budget forces the
- *  many-request path on a small fixture); the ceiling keeps a margin under
- *  the hard server limit even if someone tunes aggressively. */
+ *  [4KiB, 16MiB]. The low floor is a test hook (a tiny budget forces the
+ *  many-request path on a small fixture). */
 export function resolveByteBudget(env: NodeJS.ProcessEnv = process.env): number {
-  const DEFAULT = 32 * 1024 * 1024;
+  const DEFAULT = 4 * 1024 * 1024;
   const raw = env.SPANNERCG_BATCHWRITE_MAX_BYTES;
   if (!raw) return DEFAULT;
   const n = Number(raw);
   if (!Number.isFinite(n)) return DEFAULT;
-  return Math.min(95 * 1024 * 1024, Math.max(4096, Math.trunc(n)));
+  return Math.min(SPANNER_REQUEST_HARD_LIMIT, Math.max(4096, Math.trunc(n)));
 }
 
 /**
@@ -200,8 +190,8 @@ export function withByteMeter<T extends object>(
         if (prop === 'insert' && !opts?.allowInsert) {
           const table = typeof args[0] === 'string' ? args[0] : 'unknown';
           throw new Error(
-            `Non-idempotent MutationGroup.insert('${table}') is forbidden in Spanner BatchWrite ` +
-            '(BatchWrite has no replay protection); use upsert() with a deterministic key instead.'
+            `Non-idempotent MutationGroup.insert('${table}') is forbidden in a batch write ` +
+            '(it has no replay protection); use upsert() with a deterministic key instead.'
           );
         }
         let bytes = PER_CALL_OVERHEAD;
@@ -287,8 +277,8 @@ export async function runBatchWriteChunkWithRetry<G extends object>(opts: {
   maxAttempts: number;
   backoffMs: (attempt: number) => number;
   openStream: (groups: G[]) => NodeJS.ReadableStream;
+  /** Runs before every attempt, retries included; throwing stops the push. */
   beforeAttempt?: () => Promise<void>;
-  onRpcError?: (err: unknown) => void;
   wrapStreamError?: (err: unknown) => Error;
   getGroupTargets?: (group: G) => readonly GroupTargetMeta[] | undefined;
 }): Promise<void> {
@@ -299,7 +289,6 @@ export async function runBatchWriteChunkWithRetry<G extends object>(opts: {
     backoffMs,
     openStream,
     beforeAttempt,
-    onRpcError,
     wrapStreamError,
     getGroupTargets,
   } = opts;
@@ -369,7 +358,6 @@ export async function runBatchWriteChunkWithRetry<G extends object>(opts: {
         }
       });
       stream.on('error', (err) => {
-        onRpcError?.(err);
         streamErr = wrapStreamError ? wrapStreamError(err) : err;
         resolve();
       });
@@ -391,7 +379,6 @@ export async function runBatchWriteChunkWithRetry<G extends object>(opts: {
       ) as Error & { code?: number; grpcCode?: number };
       err.code = first.code;
       err.grpcCode = first.code;
-      onRpcError?.(err);
       throw err;
     }
 
@@ -432,7 +419,6 @@ export async function runBatchWriteChunkWithRetry<G extends object>(opts: {
         ) as Error & { code?: number; grpcCode?: number };
         err.code = first.code;
         err.grpcCode = first.code;
-        onRpcError?.(err);
         throw err;
       }
       const missingSamples = remaining.slice(0, 3).map((origIdx) => {
@@ -448,7 +434,6 @@ export async function runBatchWriteChunkWithRetry<G extends object>(opts: {
         `${label} batchWrite incomplete after ${attempt} attempts: ${remaining.length} of ${chunk.length} ` +
         `group(s) received no acknowledgement (${missingSamples.join('; ')}${priorSuffix})`
       );
-      onRpcError?.(err);
       throw err;
     }
 

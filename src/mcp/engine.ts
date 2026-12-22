@@ -127,7 +127,7 @@ export class MCPEngine {
 
   /** Shared ToolHandler — sessions delegate tool dispatch through this.
    *  Checks config.json mtimeMs so a live `spannercg setup` switch between
-   *  Cloud and Omni re-binds the RepoRouter without restarting the daemon. */
+   *  Workers re-binds the RepoRouter without restarting the daemon. */
   getToolHandler(): ToolHandler {
     this.refreshConfigIfChanged();
     return this.toolHandler;

@@ -7,18 +7,15 @@
  */
 
 /**
- * Spanner backend configuration.
+ * Where a repo's shared graph lives.
  *
- * Cloud coordinates NEVER live in the repo. The committed `spannercg.json`
- * carries the repo's IDENTITY (`repoId`) and corpus settings (`exclude`) —
- * nothing that names a GCP project, instance, or database. Coordinates come
- * from, in order:
+ * Coordinates NEVER live in the repo. The committed `spannercg.json` carries
+ * the repo's IDENTITY (`repoId`) and corpus settings (`exclude`) — no URL and
+ * no token. Those come from, in order:
  *
- *   1. env (`SPANNERCG_SPANNER_*` / `SPANNERCG_REGISTRY_*`) — CI writers and
- *      tests; setting instance AND database enables the backend with no
- *      config anywhere;
+ *   1. env (`SPANNERCG_URL` + `SPANNERCG_TOKEN`) — CI writers and tests;
  *   2. the machine config `spannercg setup` / `spannercg connect` writes
- *      (setup/global-config.ts, resolved via resolveRegistryCoords).
+ *      (setup/global-config.ts).
  *
  * Where a repo's GRAPH database lives is recorded in the shared registry
  * (`ensureRepo` at push time) and looked up by repoId — see
@@ -28,48 +25,30 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { PROJECT_CONFIG_FILENAME } from '../project-config';
-import {
-  fromConnectionProfile,
-  resolveConnectionProfile,
-  type SpannerBackendKind,
-} from './connection-profile';
+import { resolveConnectionProfile, type SpannerConnectionProfile } from './connection-profile';
 
-export interface SpannerBackendConfig {
-  /** Backend kind ('cloud' for Google Cloud Spanner, or 'omni' for local Spanner Omni). */
-  backend: SpannerBackendKind;
-  /** GCP project id. Optional — the client falls back to ADC's default. */
-  gcpProjectId?: string;
-  /** Spanner instance id. */
-  instance: string;
+export interface SpannerBackendConfig extends SpannerConnectionProfile {
   /** Database id for this repo's graph. */
   database: string;
-  /** Local Spanner Omni endpoint (host:port on loopback, e.g. localhost:15000).
-   *  Plaintext, credential-free; for local single-machine Omni only. */
-  endpoint?: string;
 }
 
 /**
- * The env-pinned backend (`SPANNERCG_SPANNER_*` + `SPANNERCG_SPANNER_DATABASE`):
- * Layer 1 connection profile from env AND `SPANNERCG_SPANNER_DATABASE` set
- * enables an explicit single-database target with no config file anywhere —
- * the raw CI/test mode. Null otherwise (throws `SpannerConfigError` if any
- * env variable is invalid or conflicting).
+ * The env-pinned backend: URL and token from env AND `SPANNERCG_SPANNER_DATABASE`
+ * set names a single database outright, with no registry lookup — the raw
+ * CI/test mode. Null otherwise.
  */
 export function envSpannerBackendConfig(env: NodeJS.ProcessEnv = process.env): SpannerBackendConfig | null {
   const resolved = resolveConnectionProfile(env);
   const database = env.SPANNERCG_SPANNER_DATABASE?.trim();
   if (!resolved || resolved.source !== 'env' || !database) return null;
-  return {
-    ...fromConnectionProfile(resolved.profile),
-    database,
-  };
+  return { ...resolved.profile, database };
 }
 
 /**
  * Write (or replace) the top-level `repoId` in `<root>/spannercg.json`,
  * preserving every other key (corpus settings survive). Creates the file
  * when absent. This is the ONLY thing the bind step commits — the repo's
- * name in the shared registry, never a cloud coordinate.
+ * name in the shared registry, never a coordinate.
  */
 export function writeRepoId(projectRoot: string, repoId: string): string {
   const file = path.join(projectRoot, PROJECT_CONFIG_FILENAME);
@@ -125,7 +104,7 @@ export function writeStoreSource(projectRoot: string, storeSource: boolean): str
 }
 
 /**
- * Resolve whether to store verbatim source code in Spanner (`file_contents`).
+ * Resolve whether to store verbatim source code in the shared graph (`file_contents`).
  * Precedence:
  *   1. Explicit option (`--store-source` / `--no-store-source` or programmatic `opts.storeSource`)
  *   2. `SPANNERCG_STORE_SOURCE` env var (`'1'` / `'true'` → true, `'0'` / `'false'` → false)
@@ -149,27 +128,23 @@ export function shouldStoreSource(
 /**
  * Default database id for a repo: `cg-<repoId>`, lowercased, illegal
  * characters (including the `/` of an owner/repo slug) folded to `-`,
- * trimmed to Spanner's 30-char database-id limit. (Ids must start with a
+ * trimmed to the Worker's 64-char limit. (Ids must start with a
  * letter — the `cg-` prefix guarantees it.) Used for FIRST onboarding;
  * after that the registry row's `graph_database` is authoritative.
  */
 export function defaultSpannerDatabaseId(repoId: string): string {
   const base = repoId.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
-  return `cg-${base}`.slice(0, 30).replace(/-+$/, '');
+  return `cg-${base}`.slice(0, 64).replace(/-+$/, '');
 }
 
 /** Registry coordinates + repo identity for the write path. */
-export interface RegistryBackendConfig {
-  backend: SpannerBackendKind;
-  gcpProjectId?: string;
-  instance: string;
+export interface RegistryBackendConfig extends SpannerConnectionProfile {
   database?: string;
-  endpoint?: string;
   repoId: string;
 }
 
 /**
- * The env-pinned registry target (Layer 1 `SPANNERCG_SPANNER_*` env +
+ * The env-pinned registry target (URL and token from env +
  * `SPANNERCG_REGISTRY_REPO_ID`, with optional `SPANNERCG_REGISTRY_DATABASE`):
  * the raw CI/test mode for the registry stage. Null otherwise. (The normal
  * path builds this from resolveRegistryCoords + the committed repoId — see
@@ -180,7 +155,7 @@ export function envRegistryBackendConfig(env: NodeJS.ProcessEnv = process.env): 
   const repoId = env.SPANNERCG_REGISTRY_REPO_ID?.trim();
   if (!resolved || resolved.source !== 'env' || !repoId) return null;
   return {
-    ...fromConnectionProfile(resolved.profile),
+    ...resolved.profile,
     ...(resolved.registryDatabase ? { database: resolved.registryDatabase } : {}),
     repoId,
   };
